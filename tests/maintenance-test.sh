@@ -68,10 +68,12 @@ check "missing from folder changes nothing" [ -f "$TO/.maintenance.b" ]
 DEPLOY="$ROOT/deploy.sh"
 SOURCE_LINE=$(grep -n 'lib/maintenance.sh' "$DEPLOY" | head -1 | cut -d: -f1)
 CARRY_LINE=$(grep -n 'carry_maintenance_locks "\$RESOLVED_LIVE_PATH" "\$NEW_RELEASE_PATH"' "$DEPLOY" | head -1 | cut -d: -f1)
-SECOND_SYNC=$(grep -n 'sync-configs.sh' "$DEPLOY" | sed -n 2p | cut -d: -f1)
+SYNC_CALLS=$(grep -c 'bash "\$SCRIPT_DIR/sync-configs.sh"' "$DEPLOY")
+SECOND_SYNC=$(grep -n 'bash "\$SCRIPT_DIR/sync-configs.sh"' "$DEPLOY" | sed -n 2p | cut -d: -f1)
 LN_LINE=$(grep -n 'ln -sfn' "$DEPLOY" | head -1 | cut -d: -f1)
 check "deploy.sh sources lib/maintenance.sh" grep -q 'source "\$SCRIPT_DIR/lib/maintenance.sh"' "$DEPLOY"
 check "deploy.sh calls carry_maintenance_locks" [ -n "$CARRY_LINE" ]
+check "deploy.sh calls sync-configs.sh exactly twice" [ "$SYNC_CALLS" -eq 2 ]
 check "call comes after the second sync-configs.sh" [ -n "$CARRY_LINE" ] && [ -n "$SECOND_SYNC" ] && [ "$CARRY_LINE" -gt "$SECOND_SYNC" ]
 check "call comes before ln -sfn" [ -n "$CARRY_LINE" ] && [ -n "$LN_LINE" ] && [ "$CARRY_LINE" -lt "$LN_LINE" ]
 check "source comes before the call" [ -n "$SOURCE_LINE" ] && [ -n "$CARRY_LINE" ] && [ "$SOURCE_LINE" -lt "$CARRY_LINE" ]
