@@ -202,9 +202,19 @@ GRANT ALL PRIVILEGES ON \`$NEW_NAME\`.* TO '$NEW_USER'@'$address';"
     fi
 }
 
+# close_school: closing is a state of the world, not a one-time act: someone may have reopened the
+# school since an earlier run. So it runs on every run that still has the copy to do, and a copy
+# or verification recorded by an earlier run is forgotten, because it may predate writes.
 close_school ()
 {
+    local kept
     CLOSE_STARTED=1
+    kept=$(grep -vxF -e copy -e verify "$STATE_FILE" || true)
+    if [ -n "$kept" ]; then
+        printf '%s\n' "$kept" > "$STATE_FILE"
+    else
+        : > "$STATE_FILE"
+    fi
     school_close "$DOMAIN" "Moving the database to $TARGET"
 }
 
@@ -283,6 +293,7 @@ check_schema ()
 open_school ()
 {
     school_open "$DOMAIN"
+    CLOSE_STARTED=0
     log "Opened $DOMAIN."
 }
 
@@ -316,12 +327,12 @@ if [ "$RESUME" -eq 0 ]; then
     DST_OPTIONS=$(mysql_options dst "$TARGET" "$NEW_USER" "$NEW_PASSWORD" "$NEW_NAME")
 
     step create create_target
-    step close close_school
+    close_school
     step copy copy_data
     step verify verify_copy
     step repoint repoint_config
 else
-    CLOSE_STARTED=1
+    grep -qxF "open" "$STATE_FILE" || CLOSE_STARTED=1
     log "The configuration already points at the new database; resuming after that step."
 fi
 

@@ -124,6 +124,76 @@ check "names the source database login" contains "$OUT" "source database"
 check "leaves no password file" [ -z "$(ls "$BASE/migrations" 2> /dev/null | grep password)" ]
 check "does not print the source password" bash -c '! grep -q secret "$1"' _ "$OUT"
 
+# --- 8. A re-run closes the school again and copies again ---
+# Fakes: ADAM logs its arguments; mysql answers the few queries the steps ask; mysqldump logs
+# its call (and fails when FAKE_DUMP_FAIL=1).
+mkdir -p "$WORK/rbin"
+cat > "$WORK/rbin/mysql" <<'FAKE'
+#!/bin/bash
+if [ "$1" = "--version" ]; then echo "mysql  Ver 8.0.0"; exit 0; fi
+query=""
+while [ $# -gt 0 ]; do [ "$1" = "-e" ] && query="$2"; shift; done
+[ -t 0 ] || cat > /dev/null
+case "$query" in
+    *VERSION*) echo "8.0.0" ;;
+    *information_schema*) echo "t1" ;;
+    *COUNT*) echo "1" ;;
+esac
+exit 0
+FAKE
+cat > "$WORK/rbin/mysqldump" <<'FAKE'
+#!/bin/bash
+if [ "$1" = "--help" ]; then exit 0; fi
+echo "dump" >> "$FAKE_LOG_DIR/dump.log"
+[ "${FAKE_DUMP_FAIL:-0}" = "1" ] && exit 1
+exit 0
+FAKE
+cat > "$WORK/rbin/fake-adam-log" <<'FAKE'
+#!/bin/bash
+echo "$*" >> "$FAKE_LOG_DIR/adam.log"
+case "$1" in
+    help) echo "schema:refresh" ;;
+    schema:status) echo "Schema is up to date" ;;
+esac
+exit 0
+FAKE
+chmod +x "$WORK/rbin/"*
+
+# rerun_case: a configuration, and a state file from an earlier run that got as far as the copy.
+rerun_case ()
+{
+    new_case
+    echo 'settings[dir_temp] = "/nonexistent/"' >> "$BASE/configs/config.$DOMAIN.ini"
+    mkdir -p "$BASE/migrations"
+    printf 'create\nclose\ncopy\n' > "$BASE/migrations/$DOMAIN.move-database.state"
+    export FAKE_LOG_DIR="$BASE"
+    rm -f "$BASE/dump.log" "$BASE/adam.log"
+}
+
+rerun ()
+{
+    OUT="$BASE/out.txt"
+    APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/rbin/fake-adam-log" MOVE_ALLOW_NON_ROOT=1 \
+        MIGRATE_POLL_SECONDS=1 PATH="$WORK/rbin:$PATH" \
+        bash "$SCRIPT" "$DOMAIN" mysql1 > "$OUT" 2>&1 < /dev/null
+    STATUS=$?
+}
+
+rerun_case
+rerun
+check "re-run completes" [ "$STATUS" -eq 0 ]
+check "re-run closes the school again" contains "$BASE/adam.log" "maintenance:enable"
+check "re-run dumps again despite a recorded copy" [ -f "$BASE/dump.log" ]
+check "re-run opens the school" contains "$BASE/adam.log" "maintenance:disable"
+
+rerun_case
+FAKE_DUMP_FAIL=1 rerun
+check "failed copy on a re-run exits non-zero" [ "$STATUS" -ne 0 ]
+check "failed copy on a re-run says the school is closed" contains "$OUT" "is CLOSED"
+check "failed copy on a re-run says to run the same command" contains "$OUT" "run the same command again"
+check "failed copy on a re-run forgot the recorded copy" bash -c '! grep -qx copy "$1"' _ "$BASE/migrations/$DOMAIN.move-database.state"
+unset FAKE_LOG_DIR
+
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."
     exit 1
