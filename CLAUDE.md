@@ -14,6 +14,11 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 - **`sync-configs.sh`** — Keeps school configuration files (`config.ini`, `config.<host>.ini`) in `$APP_BASE_DIR/configs` and links them into a release. Collects ordinary files from the live release first (they are newer than the shared copy), and removes links whose file has gone. Safe to re-run; also the repair command for `live`.
 - **`reset_opcache.sh`** — Dynamically finds the PHP-FPM socket and clears OPcache via cachetool.
 - **`install-composer.sh`** / **`install-wkhtmltopdf.sh`** — Dependency installers with checksum validation.
+- **`move-database.sh`** — Moves one school's local MySQL database to mysql1/mysql3 (run as root on the school's server). Closes the school, copies, verifies row counts, repoints the configuration, runs `schema:refresh`. Resumable by step.
+- **`move-school.sh`** / **`migrate-source.sh`** — Move a school to another web server. `move-school.sh` runs on the destination; it calls `migrate-source.sh` (the source's half) over SSH with sudo. Resumable by step; `--abort` works until the DNS step. See "Moving a school" in README.md.
+- **`lib/`** — Shared Bash functions: `common.sh` (logging, `deploy.conf` loading, ini helpers), `maintenance.sh` (close/open a school, carry locks across releases), `mysql.sh` (connections, TLS, grants).
+- **`tests/*-test.sh`** — Plain Bash tests for the scripts and `lib/`.
+- **`docs/school-move-rehearsal.md`** — Checklist for rehearsing a school move on scratch machines.
 - **`serverconfig/`** — Modular server setup scripts:
   - `install_base.sh` — OS hardening (users, SSH, UFW firewall, fail2ban)
   - `install_web.sh` — LAMP stack (Apache, PHP 8.4-FPM, MySQL, Composer)
@@ -65,6 +70,13 @@ sudo ./serverconfig/new_school.sh
 sudo ./serverconfig/tune.sh apply    # apply with backups
 sudo ./serverconfig/tune.sh revert   # restore from backups
 
+# Move a school (see README.md, "Moving a school")
+sudo ./move-database.sh <domain> <mysql-server>
+sudo ./move-school.sh <domain> --from <user@source>
+
+# Run all tests
+for t in tests/*-test.sh; do bash "$t"; done
+
 # Lock/unlock deployments
 touch $APP_BASE_DIR/deploy.lock
 rm $APP_BASE_DIR/deploy.lock
@@ -72,7 +84,7 @@ rm $APP_BASE_DIR/deploy.lock
 
 ## Key Technical Details
 
-- All scripts are Bash. No build system, linter, or test framework.
+- All scripts are Bash. No build system or linter. Tests are plain Bash scripts in `tests/`.
 - Deployment uses `flock` for atomic locking (exit code 99 = already running).
 - GitHub API authentication via PAT stored at `$TOKEN_PATH` (file permissions 600).
 - PHP-FPM socket path is discovered dynamically, not hardcoded.
