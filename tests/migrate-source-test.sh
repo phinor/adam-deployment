@@ -30,7 +30,7 @@ DOMAIN="test.adam.co.za"
 # A copy of the script with its libraries and a deploy.sh, so tests can change deploy.sh.
 mkdir -p "$WORK/tool"
 cp -r "$ROOT/lib" "$WORK/tool/lib"
-cp "$ROOT/migrate-source.sh" "$ROOT/sync-configs.sh" "$WORK/tool/"
+cp "$ROOT/migrate-source.sh" "$ROOT/sync-configs.sh" "$ROOT/rsync-sender.sh" "$WORK/tool/"
 echo 'carry_maintenance_locks "$a" "$b"' > "$WORK/tool/deploy.sh"
 SCRIPT="$WORK/tool/migrate-source.sh"
 
@@ -46,6 +46,40 @@ esac
 exit 0
 FAKE
 chmod +x "$WORK/fake-adam"
+
+# System commands: always first on PATH in run.
+mkdir -p "$WORK/bin"
+# crontab: -u <user> -l prints $FAKE_CRON for www-data when set, else $FAKE_CRON_DIR/<user>;
+# "-u <user> -" writes $FAKE_CRON_OUT.
+cat > "$WORK/bin/crontab" <<'FAKE'
+#!/bin/bash
+echo "crontab $*" >> "$FAKE_LOG"
+user="$2"
+if [ "$3" = "-l" ]; then
+    if [ "$user" = "www-data" ] && [ -n "${FAKE_CRON:-}" ]; then cat "$FAKE_CRON"; exit 0; fi
+    if [ -f "${FAKE_CRON_DIR:-/nonexistent}/$user" ]; then cat "$FAKE_CRON_DIR/$user"; exit 0; fi
+    echo "no crontab for $user" >&2
+    exit 1
+fi
+if [ "$3" = "-" ]; then cat > "$FAKE_CRON_OUT"; exit 0; fi
+FAKE
+# sudo: logs, drops "-u <user>" and runs the rest as this user.
+cat > "$WORK/bin/sudo" <<'FAKE'
+#!/bin/bash
+echo "sudo $*" >> "$FAKE_LOG"
+[ "$1" = "-u" ] && shift 2
+exec "$@"
+FAKE
+for c in a2dissite apache2ctl service; do
+    printf '#!/bin/bash\necho "%s $*" >> "$FAKE_LOG"\n' "$c" > "$WORK/bin/$c"
+done
+printf '#!/bin/bash\necho "visudo $*" >> "$FAKE_LOG"; cp "$2" "$FAKE_SUDOERS_SEEN"\n' > "$WORK/bin/visudo"
+# rsync: what rsync-sender runs; logs its arguments.
+printf '#!/bin/bash\necho "rsync $*" >> "$FAKE_RSYNC_LOG"\n' > "$WORK/bin/rsync"
+printf '#!/bin/bash\necho "systemd-run $*" >> "$FAKE_LOG"\n' > "$WORK/fake-systemd-run"
+printf '#!/bin/bash\necho "systemctl $*" >> "$FAKE_LOG"\n[ -z "${FAKE_SYSTEMCTL_FAIL:-}" ]\n' > "$WORK/fake-systemctl"
+chmod +x "$WORK/bin/"* "$WORK/fake-systemd-run" "$WORK/fake-systemctl"
+ME=$(id -un)
 
 STATUS_LOCAL='{"stores":{"documents":{"target":"local","root":"/var/webdata/adam/school/docrep/"},"thumbnails":{"target":"local","root":"/var/webdata/adam/school/docrep/thumbs/"},"staging":{"target":"s3","root":null},"exports":{"target":"s3","root":null}},"documents":{"local":12},"target":"local","pendingStaged":0,"verification":null}'
 
@@ -80,11 +114,17 @@ SITE
     echo "$STATUS_LOCAL" > "$BASE/status.json"
     : > "$BASE/fake.log"
     : > "$BASE/deploy.mutex"
+    # The configs owner's crontab runs the checkout's deploy.sh.
+    mkdir -p "$BASE/crontabs"
+    echo "*/5 * * * * cd $WORK/tool && git pull && ./deploy.sh >> /var/log/deployment.log 2>&1" > "$BASE/crontabs/$ME"
 }
 
 run ()
 {
-    MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" \
+    PATH="$WORK/bin:$PATH" FAKE_CRON_DIR="$BASE/crontabs" FAKE_RSYNC_LOG="$BASE/rsync.log" \
+        MIGRATE_SYSTEMD_RUN_CMD="${MIGRATE_SYSTEMD_RUN_CMD:-$WORK/fake-systemd-run}" \
+        MIGRATE_SYSTEMCTL_CMD="${MIGRATE_SYSTEMCTL_CMD:-$WORK/fake-systemctl}" \
+        MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" \
         ADAM_SUDOERS_FILE="${ADAM_SUDOERS_FILE:-$BASE/sudoers-file}" \
         ADAM_MIGRATE_HELPER_DIR="${ADAM_MIGRATE_HELPER_DIR:-$BASE/helper}" \
         ADAM_KEYRING_GROUP="${ADAM_KEYRING_GROUP:-$(id -gn)}" \
@@ -117,7 +157,10 @@ check "school_folder from standard root" has_line "$BASE/out" "school_folder=sch
 check "aliases from both ServerAlias lines" has_line "$BASE/out" "aliases=www.$DOMAIN custom.example.org other.example.org"
 check "release trimmed" has_line "$BASE/out" "release=2026.12.1"
 check "locks_carried yes" has_line "$BASE/out" "locks_carried=yes"
+check "deploy_scripts names the cron deploy.sh" has_line "$BASE/out" "deploy_scripts=$WORK/tool/deploy.sh"
+check "the crontabs of the configs owner and root are read" contains "$BASE/fake.log" "crontab -u root -l"
 check "mirrored no" has_line "$BASE/out" "mirrored=no"
+check "hostname reported for the keyring node" has_line "$BASE/out" "hostname=$(hostname)"
 check "inspect writes nothing else to stdout" [ "$(grep -vc '^[a-z_]*=' "$BASE/out")" -eq 0 ]
 check "storage status asked for the domain" contains "$BASE/fake.log" "docrep:storage-status --json --config=$DOMAIN"
 
@@ -151,6 +194,36 @@ new_case
 rm "$BASE/configs/config.$DOMAIN.ini"
 run inspect "$DOMAIN"
 check "inspect fails without a configuration" [ $? -ne 0 ]
+
+# --- inspect: which deploy.sh cron runs ---
+new_case
+echo "# */5 * * * * cd $WORK/tool && ./deploy.sh" > "$BASE/crontabs/$ME"
+run inspect "$DOMAIN"
+check "no cron deploy.sh: locks_carried unknown" has_line "$BASE/out" "locks_carried=unknown"
+check "no cron deploy.sh: deploy_scripts empty" has_line "$BASE/out" "deploy_scripts="
+run inspect "$DOMAIN" "$WORK/tool"
+check "--source-checkout: locks_carried from that checkout" has_line "$BASE/out" "locks_carried=yes"
+check "--source-checkout: deploy_scripts names it" has_line "$BASE/out" "deploy_scripts=$WORK/tool/deploy.sh"
+run inspect "$DOMAIN" "relative/path"
+check "a relative checkout exits 2" [ $? -eq 2 ]
+run inspect "$DOMAIN" "/a/../etc"
+check "a checkout with .. exits 2" [ $? -eq 2 ]
+
+mkdir -p "$WORK/old/lib"
+cp "$ROOT/lib/maintenance.sh" "$WORK/old/lib/"
+printf '#!/bin/bash\n# carry_maintenance_locks is not called here\n' > "$WORK/old/deploy.sh"
+new_case
+echo "*/5 * * * * $WORK/old/deploy.sh" > "$BASE/crontabs/root"
+run inspect "$DOMAIN"
+check "a second cron deploy.sh that only mentions it in a comment: locks_carried no" has_line "$BASE/out" "locks_carried=no"
+check "deploy_scripts lists both" has_line "$BASE/out" "deploy_scripts=$WORK/tool/deploy.sh $WORK/old/deploy.sh"
+echo 'carry_maintenance_locks "$a" "$b"' > "$WORK/old/deploy.sh"
+rm "$WORK/old/lib/maintenance.sh"
+run inspect "$DOMAIN"
+check "a cron deploy.sh without lib/maintenance.sh: locks_carried no" has_line "$BASE/out" "locks_carried=no"
+cp "$ROOT/lib/maintenance.sh" "$WORK/old/lib/"
+run inspect "$DOMAIN"
+check "both cron deploy.sh carry: locks_carried yes" has_line "$BASE/out" "locks_carried=yes"
 
 # --- keyring ---
 new_case
@@ -189,7 +262,11 @@ run prepare "$DOMAIN"
 check "prepare without a user exits 2" [ $? -eq 2 ]
 run retire "$DOMAIN"
 check "retire without a destination exits 2" [ $? -eq 2 ]
-env -u MOVE_ALLOW_NON_ROOT APP_BASE_DIR="$BASE" "$SCRIPT" finish "$DOMAIN" > /dev/null 2>&1
+# The seams point at temporary paths, so even a run as root never touches the real files.
+env -u MOVE_ALLOW_NON_ROOT APP_BASE_DIR="$BASE" ADAM_SUDOERS_FILE="$BASE/sudoers-file" \
+    ADAM_MIGRATE_HELPER_DIR="$BASE/helper" MIGRATE_SYSTEMCTL_CMD="$WORK/fake-systemctl" \
+    MIGRATE_SYSTEMD_RUN_CMD="$WORK/fake-systemd-run" ADAM_MIGRATE_LOG_DIR="$BASE/log" \
+    "$SCRIPT" finish "$DOMAIN" > /dev/null 2>&1
 ROOT_RC=$?
 if [ "$(id -u)" -ne 0 ]; then
     check "refuses to run as non-root" [ "$ROOT_RC" -ne 0 ]
@@ -212,29 +289,12 @@ ADAM_SUDOERS_FILE="$SUDOERS" run finish "$DOMAIN"
 check "finish exits 0" [ $? -eq 0 ]
 check "finish removes the sudoers file" [ ! -e "$SUDOERS" ]
 check "finish removes the helper copy" [ ! -e "$BASE/helper" ]
-ADAM_SUDOERS_FILE="$SUDOERS" run finish "$DOMAIN"
-check "finish is fine when the file is absent" [ $? -eq 0 ]
+check "finish cancels the 24-hour expiry" contains "$BASE/fake.log" "systemctl stop adam-migrate-expire-test-adam-co-za.timer"
+FAKE_SYSTEMCTL_FAIL=1 ADAM_SUDOERS_FILE="$SUDOERS" run finish "$DOMAIN"
+check "finish is fine when the file is absent and systemctl fails" [ $? -eq 0 ]
 
 # --- retire, with fake system commands ---
 new_case
-mkdir -p "$WORK/bin"
-cat > "$WORK/bin/crontab" <<'FAKE'
-#!/bin/bash
-echo "crontab $*" >> "$FAKE_LOG"
-if [ "$1 $2" = "-u www-data" ] && [ "$3" = "-l" ]; then cat "$FAKE_CRON"; exit 0; fi
-if [ "$3" = "-" ]; then cat > "$FAKE_CRON_OUT"; exit 0; fi
-FAKE
-# sudo: logs, drops "-u <user>" and runs the rest as this user.
-cat > "$WORK/bin/sudo" <<'FAKE'
-#!/bin/bash
-echo "sudo $*" >> "$FAKE_LOG"
-[ "$1" = "-u" ] && shift 2
-exec "$@"
-FAKE
-for c in a2dissite apache2ctl service; do
-    printf '#!/bin/bash\necho "%s $*" >> "$FAKE_LOG"\n' "$c" > "$WORK/bin/$c"
-done
-chmod +x "$WORK/bin/"*
 cat > "$BASE/cron" <<CRON
 MAILTO=""
 * * * * * php /var/www/adam/live/cron.php --config=$DOMAIN > /dev/null
@@ -265,6 +325,9 @@ check "retired folder has the configs folder's group-readable setgid mode" [ "$(
 check "retire removes the sudoers file" [ ! -e "$SUDOERS" ]
 check "retire removes the helper copy" [ ! -e "$BASE/helper" ]
 check "retire runs sync-configs.sh as the owner of configs" contains "$BASE/fake.log" "sudo -u $(id -un) $WORK/tool/sync-configs.sh $BASE/configs"
+check "retire makes the retired folder as the owner of configs" contains "$BASE/fake.log" "sudo -u $ME mkdir -- $BASE/configs/retired/$TODAY"
+check "retire moves the configuration as the owner of configs" contains "$BASE/fake.log" "sudo -u $ME mv -- $BASE/configs/config.$DOMAIN.ini $BASE/configs/retired/$TODAY/config.$DOMAIN.ini"
+check "retire cancels the 24-hour expiry" contains "$BASE/fake.log" "systemctl stop adam-migrate-expire-test-adam-co-za.timer"
 
 # --- a second retire of a retired school succeeds (a lost answer, or a half-failed first run) ---
 : > "$BASE/fake.log"
@@ -272,7 +335,8 @@ PATH="$WORK/bin:$PATH" FAKE_CRON="$BASE/cron.out" FAKE_CRON_OUT="$BASE/cron.agai
     ADAM_SUDOERS_FILE="$SUDOERS" run retire "$DOMAIN" "school13"
 check "a second retire exits 0" [ $? -eq 0 ]
 check "a second retire leaves the retired configuration" [ -f "$BASE/configs/retired/$TODAY/config.$DOMAIN.ini" ]
-check "a second retire does not comment a line twice" [ "$(grep -c "# moved to school13 $TODAY: # moved" "$BASE/cron.again")" -eq 0 ]
+check "a second retire does not rewrite the crontab" [ ! -e "$BASE/cron.again" ]
+check "a second retire says no cron line matched" contains "$BASE/err" "No line in www-data's crontab"
 
 # --- retire collects an ordinary live file first ---
 new_case
@@ -319,9 +383,6 @@ check "keyring runs no ADAM command then" lacks_line "$BASE/fake.log" "secrets:g
 
 # --- prepare ---
 new_case
-mkdir -p "$WORK/bin"
-printf '#!/bin/bash\necho "visudo $*" >> "$FAKE_LOG"; cp "$2" "$FAKE_SUDOERS_SEEN"\n' > "$WORK/bin/visudo"
-chmod +x "$WORK/bin/visudo"
 echo "DEPLOY=1" > "$WORK/tool/deploy.conf"
 ADAM_MIGRATE_TRUSTED_ROOT="$BASE" PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
 check "prepare exits 0" [ $? -eq 0 ]
@@ -332,7 +393,17 @@ check "rule names the copy, not the checkout" contains "$BASE/sudoers-file" "$BA
 check "rule lists every subcommand but prepare" [ "$(grep -o "migrate-source.sh [a-z]* \*" "$BASE/sudoers-file" | wc -l)" -eq 6 ]
 check "rule has no prepare entry" [ "$(grep -c "prepare" "$BASE/sudoers-file")" -eq 0 ]
 check "rule has no bare wildcard entry" [ "$(grep -c "migrate-source.sh \*" "$BASE/sudoers-file")" -eq 0 ]
-check "rule grants rsync sender" contains "$BASE/sudoers-file" "deployer ALL=(root) NOPASSWD: "
+check "rule grants the rsync wrapper" contains "$BASE/sudoers-file" "deployer ALL=(root) NOPASSWD: $BASE/helper/rsync-sender *, "
+check "rule no longer grants rsync itself" [ "$(grep -c -- "--server" "$BASE/sudoers-file")" -eq 0 ]
+check "copy has the rsync wrapper" [ -x "$BASE/helper/rsync-sender" ]
+check "the wrapper names rsync" has_line "$BASE/helper/rsync-sender.conf" "rsync=$WORK/bin/rsync"
+check "the wrapper allows the documents root" has_line "$BASE/helper/rsync-sender.conf" "root=/var/webdata/adam/school/docrep"
+check "the wrapper allows the backup folder" has_line "$BASE/helper/rsync-sender.conf" "root=/var/webdata/adam/school/backup"
+check "the wrapper allows the configuration" has_line "$BASE/helper/rsync-sender.conf" "root=$BASE/configs/config.$DOMAIN.ini"
+check "the wrapper allows the keyring" has_line "$BASE/helper/rsync-sender.conf" "root=$BASE/configs/keyring.$DOMAIN.ini"
+check "the wrapper does not allow thumbnails on their own" lacks_line "$BASE/helper/rsync-sender.conf" "root=/var/webdata/adam/school/docrep/thumbs"
+check "prepare schedules its own removal in 24 hours" contains "$BASE/fake.log" "systemd-run --on-active=24h --unit=adam-migrate-expire-test-adam-co-za $BASE/helper/migrate-source.sh finish $DOMAIN"
+check "prepare does not warn when another account owns configs" lacks_line "$BASE/err" "x" && ! grep -q "passwordless" "$BASE/err"
 check "rule does not name the checkout" [ "$(grep -cF "$WORK/tool" "$BASE/sudoers-file")" -eq 0 ]
 check "sudoers mode 0440" [ "$(stat -c %a "$BASE/sudoers-file")" = "440" ]
 check "copy has the script" [ -x "$BASE/helper/migrate-source.sh" ]
@@ -352,9 +423,10 @@ MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_MIGRATE_HELPER_DIR="$BASE/helper
 check "prepare run from the installed copy exits 1" [ $? -eq 1 ]
 check "the helper is unchanged after that" [ "$(cksum "$BASE/helper/migrate-source.sh")" = "$before" ]
 
+PATH="$WORK/bin:$PATH" FAKE_CRON_DIR="$BASE/crontabs" \
 MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" MIGRATE_APACHE_DIR="$BASE/sites-available" \
     FAKE_LOG="$BASE/fake.log" FAKE_STATUS="$BASE/status.json" "$BASE/helper/migrate-source.sh" inspect "$DOMAIN" > "$BASE/out2" 2> /dev/null
-check "the copy reports locks_carried from the checkout" has_line "$BASE/out2" "locks_carried=yes"
+check "the copy reports locks_carried from the cron deploy.sh" has_line "$BASE/out2" "locks_carried=yes"
 
 new_case
 chmod 777 "$BASE"
@@ -368,6 +440,80 @@ chmod 775 "$BASE/a"
 ADAM_MIGRATE_HELPER_DIR="$BASE/a/b/helper" ADAM_MIGRATE_TRUSTED_ROOT="$BASE" PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
 check "prepare refuses a group-writable ancestor of the helper folder" [ $? -eq 1 ]
 check "nothing was installed there" [ ! -e "$BASE/a/b/helper" ]
+
+# --- prepare refuses when the storage status cannot be read, and installs nothing ---
+new_case
+echo "not json" > "$BASE/status.json"
+ADAM_MIGRATE_TRUSTED_ROOT="$BASE" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+check "prepare with an unreadable storage status exits 1" [ $? -eq 1 ]
+check "prepare with an unreadable storage status installs no rule" [ ! -e "$BASE/sudoers-file" ]
+check "prepare with an unreadable storage status installs no helper" [ ! -e "$BASE/helper" ]
+
+# --- prepare for the account that owns configs warns ---
+new_case
+ADAM_MIGRATE_TRUSTED_ROOT="$BASE" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" "$ME"
+check "prepare for the configs owner exits 0" [ $? -eq 0 ]
+check "prepare warns that the deploy account owns configs" contains "$BASE/err" "passwordless"
+
+# --- prepare without systemd-run warns that the rule does not expire by itself ---
+new_case
+MIGRATE_SYSTEMD_RUN_CMD="$WORK/no-such-systemd-run" ADAM_MIGRATE_TRUSTED_ROOT="$BASE" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+check "prepare without systemd-run still exits 0" [ $? -eq 0 ]
+check "prepare without systemd-run warns" contains "$BASE/err" "does not expire by itself"
+
+# --- the rsync wrapper ---
+new_case
+mkdir -p "$BASE/data/docrep/sub" "$BASE/data/backup" "$BASE/data/other"
+echo '{"stores":{"documents":{"target":"local","root":"'"$BASE"'/data/docrep/"},"thumbnails":{"target":"local","root":null},"staging":{"target":"local","root":null},"exports":{"target":"local","root":null}},"documents":{"local":1},"target":"local"}' > "$BASE/status.json"
+sed -i "s|/var/webdata/adam/school/backup/|$BASE/data/backup/|" "$BASE/configs/config.$DOMAIN.ini"
+ADAM_MIGRATE_TRUSTED_ROOT="$BASE" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+check "prepare for the wrapper tests exits 0" [ $? -eq 0 ]
+ln -s "$BASE/data/other" "$BASE/data/docrep/escape"
+sender ()
+{
+    : > "$BASE/rsync.log"
+    FAKE_RSYNC_LOG="$BASE/rsync.log" "$BASE/helper/rsync-sender" "$@" > /dev/null 2> "$BASE/sender.err"
+}
+sender_ran () { [ -s "$BASE/rsync.log" ]; }
+sender_refused () { [ "$1" -eq 1 ] && ! sender_ran; }
+
+sender --server --sender -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/"
+check "wrapper runs the warm copy's sender" [ $? -eq 0 ]
+check "wrapper passes the arguments to rsync" has_line "$BASE/rsync.log" "rsync --server --sender -lHogDtpre.iLsfxCIvu . $BASE/data/docrep/"
+sender --server --sender -nlHogDtpre.iLsfxCIvu . "$BASE/data/backup/"
+check "wrapper runs the dry run's sender" sender_ran
+sender --server --sender -e.LsfxCIvu . "$BASE/configs/config.$DOMAIN.ini"
+check "wrapper runs a single file's sender" sender_ran
+sender --server --sender -e.LsfxCIvu . "$BASE/configs/keyring.$DOMAIN.ini"
+check "wrapper sends the keyring" sender_ran
+sender --server --sender --numeric-ids -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/sub"
+check "wrapper allows --numeric-ids and a folder below a root" sender_ran
+
+for bad in --log-file=/etc/x --remove-source-files --files-from=/etc/x --temp-dir=/tmp --partial-dir=x \
+           --backup --backup-dir=/x --write-batch=/x --only-write-batch=/x --daemon --config=/x --delete; do
+    sender --server --sender "$bad" -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/"
+    check "wrapper refuses $bad" sender_refused $?
+done
+for bad in -LogDtpre.iLsfxCIvu -kre.iLsfxCIvu -sre.iLsfxCIvu -e -x/y -; do
+    sender --server --sender "$bad" . "$BASE/data/docrep/"
+    check "wrapper refuses the option block $bad" sender_refused $?
+done
+sender --server --sender -lHogDtpre.iLsfxCIvu . /etc/
+check "wrapper refuses a path outside the roots" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/escape/"
+check "wrapper refuses a link that leads out of a root" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/../other/"
+check "wrapper refuses .. out of a root" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/" /etc/passwd
+check "wrapper refuses when any path is outside" sender_refused $?
+sender --server -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/"
+check "wrapper refuses a receiver (no --sender)" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu "$BASE/data/docrep/"
+check "wrapper refuses a call without the . argument" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu .
+check "wrapper refuses a call without a path" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu "$BASE/data/docrep/" . "$BASE/data/docrep/"
+check "wrapper refuses a path before the . argument" sender_refused $?
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."

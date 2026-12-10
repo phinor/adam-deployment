@@ -116,3 +116,78 @@ mirrored_database ()
 {
     grep -qF -- "\"$1\"" "$LIVE_DIR/database/db_mirrors.php" 2> /dev/null
 }
+
+# cron_deploy_scripts <user...>: prints, one per line, every deploy.sh the users' crontabs run, as
+# an absolute path. A relative path is taken from the last "cd <folder>" before it on the line, or
+# from the user's home folder. Commented lines and variable lines are skipped.
+cron_deploy_scripts ()
+{
+    local user home table path
+    for user in "$@"; do
+        table=$(crontab -u "$user" -l 2> /dev/null) || continue
+        home=$(getent passwd "$user" 2> /dev/null | cut -d: -f6) || home=""
+        printf '%s\n' "$table" | HOME_DIR="${home:-/}" awk '
+            function expand(p) {
+                gsub(/["\047]/, "", p)
+                if (p == "~") return home
+                if (substr(p, 1, 2) == "~/") return home "/" substr(p, 3)
+                return p
+            }
+            BEGIN { home = ENVIRON["HOME_DIR"] }
+            /^[ \t]*(#|$)/ { next }
+            /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/ { next }
+            {
+                line = $0
+                gsub(/&&|\|\||[;|()]/, " ", line)
+                n = split(line, t, /[ \t]+/)
+                cwd = home
+                for (i = 1; i <= n; i++) {
+                    if (t[i] == "cd" && i < n) { cwd = expand(t[i + 1]); i++; continue }
+                    w = expand(t[i])
+                    if (w ~ /(^|\/)deploy\.sh$/) {
+                        if (substr(w, 1, 1) != "/") w = cwd "/" w
+                        print w
+                    }
+                }
+            }
+        '
+    done | while IFS= read -r path; do
+        readlink -m -- "$path"
+    done | awk '!seen[$0]++'
+}
+
+# deploy_script_carries_locks <deploy.sh>: exit 0 when the file exists, calls
+# carry_maintenance_locks on a line that is not a comment, and its lib/maintenance.sh defines it.
+deploy_script_carries_locks ()
+{
+    local script="$1" lib
+    lib="$(dirname "$script")/lib/maintenance.sh"
+    [ -f "$script" ] && [ -f "$lib" ] || return 1
+    grep -vE '^[[:space:]]*#' "$script" | grep -qE '(^|[[:space:];&|])carry_maintenance_locks([[:space:]]|$)' || return 1
+    grep -qE '^[[:space:]]*carry_maintenance_locks[[:space:]]*\(\)' "$lib"
+}
+
+# locks_carried_report <extra-deploy.sh-or-empty> <user...>: prints "<yes|no|unknown> <paths>":
+# yes when every deploy.sh the users' crontabs run (plus the extra one) carries maintenance
+# locks, no when one does not, unknown when there is none to check.
+locks_carried_report ()
+{
+    local extra="$1" verdict=yes script
+    local -a scripts=()
+    shift
+    mapfile -t scripts < <(cron_deploy_scripts "$@")
+    if [ -n "$extra" ]; then
+        extra=$(readlink -m -- "$extra")
+        if ! printf '%s\n' ${scripts[@]+"${scripts[@]}"} | grep -qxF -- "$extra"; then
+            scripts+=("$extra")
+        fi
+    fi
+    if [ ${#scripts[@]} -eq 0 ]; then
+        echo "unknown "
+        return 0
+    fi
+    for script in "${scripts[@]}"; do
+        deploy_script_carries_locks "$script" || verdict=no
+    done
+    echo "$verdict ${scripts[*]}"
+}

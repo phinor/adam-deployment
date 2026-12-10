@@ -2,7 +2,7 @@
 # The source server's half of a school move. move-school.sh runs it on the source over SSH with
 # sudo and reads the key=value lines it prints. The first line is always protocol=1.
 #
-#   sudo migrate-source.sh inspect <domain>
+#   sudo migrate-source.sh inspect <domain> [<deploy-checkout>]
 #   sudo migrate-source.sh keyring <domain>
 #   sudo migrate-source.sh prepare <domain> <ssh-user>
 #   sudo migrate-source.sh close <domain>
@@ -30,11 +30,13 @@ APACHE_ENABLED_DIR="${MIGRATE_APACHE_ENABLED_DIR:-$APACHE_DIR/../sites-enabled}"
 # a file the deploy user can edit.
 HELPER_DIR="${ADAM_MIGRATE_HELPER_DIR:-/usr/local/lib/adam-migrate}"
 KEYRING_GROUP="${ADAM_KEYRING_GROUP:-www-data}"
-# The copy has no deploy.sh beside it; its "checkout" file names the folder it was copied from.
+# The copy has no checkout beside it; its "checkout" file names the folder it was copied from.
 CHECKOUT_DIR="$SCRIPT_DIR"
 if [ -f "$SCRIPT_DIR/checkout" ]; then
     CHECKOUT_DIR=$(cat "$SCRIPT_DIR/checkout")
 fi
+SYSTEMD_RUN="${MIGRATE_SYSTEMD_RUN_CMD:-systemd-run}"
+SYSTEMCTL="${MIGRATE_SYSTEMCTL_CMD:-systemctl}"
 
 # File descriptor 3 is the real standard output; everything else, including log, goes to stderr.
 exec 3>&1 1>&2
@@ -45,13 +47,16 @@ usage ()
     cat >&2 <<USAGE
 Usage: sudo $0 <subcommand> <domain> [argument]
 
-  inspect <domain>                 print what move-school.sh needs to know about the school
+  inspect <domain> [<checkout>]    print what move-school.sh needs to know about the school;
+                                   <checkout> is a deploy checkout to check as well as the
+                                   deploy.sh that cron runs
   keyring <domain>                 make sure the school has a keyring that passes secrets:check
-  prepare <domain> <ssh-user>      let <ssh-user> run rsync and this script as root
+  prepare <domain> <ssh-user>      let <ssh-user> run rsync-sender and this script as root,
+                                   for 24 hours at most
   close <domain>                   put the school into maintenance mode and wait for its jobs
   reopen <domain>                  take the school out of maintenance mode
   retire <domain> <destination>    stop serving the school from this server
-  finish <domain>                  remove the sudoers file
+  finish <domain>                  remove the sudoers file and the helper
 USAGE
 }
 
@@ -65,7 +70,13 @@ DOMAIN="$2"
 ARG="${3:-}"
 
 case "$SUBCOMMAND" in
-    inspect | keyring | close | reopen | finish) ;;
+    inspect)
+        if [ -n "$ARG" ] && { ! [[ "$ARG" =~ ^/[A-Za-z0-9._/-]*$ ]] || [[ "/$ARG/" == */../* ]]; }; then
+            echo "Invalid deploy checkout: $ARG (give an absolute path)." >&2
+            exit 2
+        fi
+        ;;
+    keyring | close | reopen | finish) ;;
     prepare | retire)
         if [ -z "$ARG" ]; then
             usage
@@ -102,6 +113,23 @@ site_files ()
     return 0
 }
 
+# storage_status: prints docrep:storage-status --json for the school, checked.
+storage_status ()
+{
+    local status
+    status=$(adam "$DOMAIN" docrep:storage-status --json) || \
+        error_exit "docrep:storage-status failed for $DOMAIN."
+    jq -e '.stores and .documents' > /dev/null <<< "$status" || \
+        error_exit "docrep:storage-status gave output that is not understood for $DOMAIN."
+    printf '%s\n' "$status"
+}
+
+# configs_owner: the user who owns $CONFIGS_DIR (the deploy user).
+configs_owner ()
+{
+    stat -c %U "$CONFIGS_DIR" || error_exit "Cannot read $CONFIGS_DIR."
+}
+
 inspect ()
 {
     [ -f "$CONFIG" ] || error_exit "No configuration for $DOMAIN: $CONFIG does not exist."
@@ -112,17 +140,14 @@ inspect ()
     fi
 
     local db_host db_name status store root disk disks storage_keys school_folder aliases
-    local release locks_carried mirrored db_local keyring_path="" docs_root
+    local release locks_carried mirrored db_local keyring_path="" docs_root report owner
 
     db_host=$(ini_get "$CONFIG" "db_host") || db_host=""
     db_name=$(ini_get "$CONFIG" "db_name") || db_name=""
     db_local=no
     is_local_db_host "$db_host" && db_local=yes
 
-    status=$(adam "$DOMAIN" docrep:storage-status --json) || \
-        error_exit "docrep:storage-status failed for $DOMAIN."
-    jq -e '.stores and .documents' > /dev/null <<< "$status" || \
-        error_exit "docrep:storage-status gave output that is not understood for $DOMAIN."
+    status=$(storage_status)
 
     [ -f "$KEYRING" ] && keyring_path="$KEYRING"
 
@@ -136,8 +161,10 @@ inspect ()
 
     release=$(tr -d '[:space:]' < "$APP_BASE_DIR/current.txt" 2> /dev/null) || release=""
 
-    locks_carried=no
-    grep -q carry_maintenance_locks "$CHECKOUT_DIR/deploy.sh" 2> /dev/null && locks_carried=yes
+    # The deploy.sh that matters is the one cron runs, not the checkout this was started from.
+    owner=$(configs_owner)
+    report=$(locks_carried_report "${ARG:+$ARG/deploy.sh}" "$owner" root)
+    locks_carried="${report%% *}"
 
     mirrored=no
     [ -n "$db_name" ] && mirrored_database "$db_name" && mirrored=yes
@@ -169,11 +196,14 @@ inspect ()
     out "aliases=$aliases"
     out "release=$release"
     out "locks_carried=$locks_carried"
+    out "deploy_scripts=${report#* }"
     out "mirrored=$mirrored"
+    out "hostname=$(hostname)"
 
     [ -z "$keyring_path" ] && out "warning=$DOMAIN has no keyring file yet."
     [ -z "$aliases" ] && out "warning=No ServerAlias names found in the Apache site of $DOMAIN."
     [ -z "$release" ] && out "warning=Could not read the ADAM release from $APP_BASE_DIR/current.txt."
+    [ "$locks_carried" = "unknown" ] && out "warning=No crontab of $owner or root runs deploy.sh."
     return 0
 }
 
@@ -205,8 +235,18 @@ keyring ()
     out "keyring=$KEYRING"
 }
 
+# expiry_unit: the name of the systemd timer that removes the helper after 24 hours.
+expiry_unit ()
+{
+    echo "adam-migrate-expire-$(printf '%s' "$DOMAIN" | tr -c 'A-Za-z0-9' '-')"
+}
+
 remove_helper ()
 {
+    if command -v "$SYSTEMCTL" > /dev/null 2>&1; then
+        # Only the timer: when the timer itself runs finish, stopping the service would stop it.
+        "$SYSTEMCTL" stop "$(expiry_unit).timer" > /dev/null 2>&1 || true
+    fi
     rm -f "$SUDOERS_FILE"
     case "$HELPER_DIR" in
         "" | / | /usr | /usr/local | /usr/local/lib) ;;
@@ -214,9 +254,54 @@ remove_helper ()
     esac
 }
 
+# sender_roots: prints, one per line, every path rsync-sender may send: the documents root when
+# it is on local disk, the backup folder, the configuration and the keyring; links resolved.
+sender_roots ()
+{
+    local status docs disk backup root
+    # Inside $(...) errexit is off, so every failure is passed on by hand.
+    status=$(storage_status) || return 1
+    docs=$(jq -r '.stores.documents.root // ""' <<< "$status")
+    disk=$(jq -r '.stores.documents.target // ""' <<< "$status")
+    backup=$(ini_get "$CONFIG" "settings [ cron_backup_location ]" || true)
+    {
+        [ -n "$docs" ] && [ "$disk" = "local" ] && echo "$docs"
+        [ -n "$backup" ] && echo "$backup"
+        echo "$CONFIG"
+        echo "$KEYRING"
+    } | while IFS= read -r root; do
+        root=$(readlink -m -- "$root")
+        case "$root" in
+            / | /etc | /etc/* | /root | /root/* | /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /boot | /boot/*)
+                error_exit "$root cannot be copied by a school move: it is a system folder. Fix the school's configuration first."
+                ;;
+        esac
+        [[ "$root" == /*/* ]] || error_exit "$root is too close to / to be copied by a school move. Move this school by hand."
+        echo "$root"
+    done
+}
+
+# schedule_expiry: removes the helper and the sudoers rule after 24 hours, whatever happens to
+# the move, when systemd-run exists.
+schedule_expiry ()
+{
+    local unit
+    unit=$(expiry_unit)
+    if ! command -v "$SYSTEMD_RUN" > /dev/null 2>&1 || ! command -v "$SYSTEMCTL" > /dev/null 2>&1; then
+        warn "systemd-run is not available, so the sudoers rule does not expire by itself after 24 hours. It goes when the move finishes or is aborted; otherwise run: sudo $HELPER_DIR/migrate-source.sh finish $DOMAIN"
+        return 0
+    fi
+    "$SYSTEMCTL" stop "$unit.timer" "$unit.service" > /dev/null 2>&1 || true
+    if "$SYSTEMD_RUN" --on-active=24h --unit="$unit" "$HELPER_DIR/migrate-source.sh" finish "$DOMAIN" > /dev/null 2>&1; then
+        log "The helper and the sudoers rule remove themselves in 24 hours ($unit.timer)."
+    else
+        warn "Could not schedule the removal of the sudoers rule in 24 hours. It goes when the move finishes or is aborted; otherwise run: sudo $HELPER_DIR/migrate-source.sh finish $DOMAIN"
+    fi
+}
+
 prepare ()
 {
-    local user="$ARG" rsync_path tmp parent want_uid stage f trusted rule sub
+    local user="$ARG" rsync_path tmp parent want_uid stage f trusted rule sub roots
 
     [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || error_exit "Invalid user name: $user"
     rsync_path=$(command -v rsync) || error_exit "rsync is not installed on this server."
@@ -240,10 +325,18 @@ prepare ()
         parent=$(dirname "$parent")
     done
 
+    roots=$(sender_roots) || exit 1
+
     stage="$HELPER_DIR.new.$$"
     rm -rf "$stage"
     install -d -m 0755 "$stage" "$stage/lib"
     install -m 0755 "$CHECKOUT_DIR/migrate-source.sh" "$CHECKOUT_DIR/sync-configs.sh" "$stage/"
+    install -m 0755 "$CHECKOUT_DIR/rsync-sender.sh" "$stage/rsync-sender"
+    {
+        echo "rsync=$rsync_path"
+        printf '%s\n' "$roots" | sed 's/^/root=/'
+    } > "$stage/rsync-sender.conf"
+    chmod 0644 "$stage/rsync-sender.conf"
     for f in "$CHECKOUT_DIR"/lib/*.sh; do
         install -m 0644 "$f" "$stage/lib/"
     done
@@ -258,7 +351,9 @@ prepare ()
 
     tmp=$(mktemp "$SUDOERS_FILE.tmp.XXXXXX")
     # Never prepare, and never a bare *: prepare installs files from the deploy user's checkout.
-    rule="$rsync_path --server --sender *"
+    # Never rsync itself: its options can write files as root. rsync-sender allows only reading
+    # the school's own folders.
+    rule="$HELPER_DIR/rsync-sender *"
     for sub in inspect keyring close reopen retire finish; do
         rule="$rule, $HELPER_DIR/migrate-source.sh $sub *"
     done
@@ -273,6 +368,10 @@ prepare ()
     fi
     mv "$tmp" "$SUDOERS_FILE"
     log "Installed $SUDOERS_FILE for $user and the helper in $HELPER_DIR."
+    schedule_expiry
+    if [ "$user" = "$(configs_owner)" ]; then
+        warn "$user owns $CONFIGS_DIR, so it is the deploy account: until the move ends (24 hours at most), the passwordless sudoers entries for the helper and rsync-sender belong to the deploy account. Use another account with sudo for the move if you can."
+    fi
     out "protocol=$PROTOCOL"
     out "helper=$HELPER_DIR/migrate-source.sh"
 }
@@ -283,15 +382,14 @@ prepare ()
 run_sync ()
 {
     local owner
-    owner=$(stat -c %U "$CONFIGS_DIR") || error_exit "Cannot read $CONFIGS_DIR."
-    mkdir -p "$(dirname "$DEPLOY_MUTEX")"
-    ( flock 9 || exit 1; sudo -u "$owner" "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" ) 9> "$DEPLOY_MUTEX" || \
+    owner=$(configs_owner)
+    with_deploy_lock sudo -u "$owner" "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" || \
         error_exit "sync-configs.sh failed."
 }
 
 retire ()
 {
-    local destination="$ARG" today dir name current
+    local destination="$ARG" today dir name current updated hits owner
 
     [[ "$destination" =~ ^[A-Za-z0-9._-]+$ ]] || error_exit "Invalid destination name: $destination"
     today=$(date +%F)
@@ -300,7 +398,8 @@ retire ()
     # Crontab: comment the school's lines. The domain must end at whitespace or the line's end,
     # so school.adam.co.za does not match school.adam.co.za.other.
     if current=$(crontab -u www-data -l 2> /dev/null); then
-        printf '%s\n' "$current" | MARK="# moved to $destination $today: " DOM="--config=$DOMAIN" awk '
+        # The last line awk prints is the number of lines it commented out.
+        updated=$(printf '%s\n' "$current" | MARK="# moved to $destination $today: " DOM="--config=$DOMAIN" awk '
             BEGIN { dom = ENVIRON["DOM"]; mark = ENVIRON["MARK"] }
             {
                 hit = 0
@@ -312,10 +411,18 @@ retire ()
                         rest = substr(rest, p + length(dom))
                     }
                 }
+                hits += hit
                 print (hit ? mark $0 : $0)
             }
-        ' | crontab -u www-data - || error_exit "Could not write www-data's crontab."
-        log "Commented $DOMAIN out of www-data's crontab."
+            END { print hits + 0 }
+        ')
+        hits=$(tail -n 1 <<< "$updated")
+        if [ "$hits" -eq 0 ]; then
+            warn "No line in www-data's crontab runs --config=$DOMAIN, so none was commented out. Check it: sudo crontab -u www-data -l"
+        else
+            sed '$d' <<< "$updated" | crontab -u www-data - || error_exit "Could not write www-data's crontab."
+            log "Commented $hits line(s) for $DOMAIN out of www-data's crontab."
+        fi
     else
         warn "www-data has no crontab; nothing to comment out."
     fi
@@ -333,16 +440,19 @@ retire ()
     # into configs, so moving the configs copy away cannot leave a live copy to be copied back.
     run_sync
 
-    # Configuration and keyring: a folder the deploy user can still work in, never root-only.
+    # Configuration and keyring: done as the owner of configs/, in a folder it can still work in.
+    # As root, a link the deploy user planted at retired/<date> would carry the files anywhere.
+    owner=$(configs_owner)
     for current in "$CONFIGS_DIR/retired" "$dir"; do
         if [ ! -d "$current" ]; then
-            mkdir "$current"
-            chown --reference="$CONFIGS_DIR" "$current" 2> /dev/null || true
-            chmod 2750 "$current"
+            sudo -u "$owner" mkdir -- "$current" || error_exit "Could not create $current."
+            sudo -u "$owner" chmod 2750 "$current" || error_exit "Could not set the mode of $current."
         fi
     done
     for name in "config.$DOMAIN.ini" "keyring.$DOMAIN.ini"; do
-        [ -f "$CONFIGS_DIR/$name" ] && mv "$CONFIGS_DIR/$name" "$dir/$name"
+        if [ -e "$CONFIGS_DIR/$name" ] || [ -L "$CONFIGS_DIR/$name" ]; then
+            sudo -u "$owner" mv -- "$CONFIGS_DIR/$name" "$dir/$name" || error_exit "Could not move $name to $dir."
+        fi
     done
     log "Moved the configuration and keyring of $DOMAIN to $dir."
 
