@@ -10,13 +10,46 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+# migrate_dir: creates and prints the folder for the move scripts' logs, state and kept copies.
+# Run as root it is /var/log/adam-migrate, owned by root and 0700: those scripts write there as
+# root, so it must not lie under APP_BASE_DIR, which the deploy user controls (a link planted
+# there would have root write through it). ADAM_MIGRATE_LOG_DIR overrides it. Not run as root
+# (the tests), it is $APP_BASE_DIR/migrations.
+migrate_dir ()
+{
+    local dir
+    if [ -n "${ADAM_MIGRATE_LOG_DIR:-}" ]; then
+        dir="$ADAM_MIGRATE_LOG_DIR"
+    elif [ "$(id -u)" -eq 0 ]; then
+        dir="/var/log/adam-migrate"
+    else
+        dir="${APP_BASE_DIR:-/var/www/adam}/migrations"
+    fi
+    if [ ! -d "$dir" ]; then
+        ( umask 077; mkdir -p "$dir" ) || return 1
+    fi
+    if [ "$(id -u)" -eq 0 ] && { [ -L "$dir" ] || [ "$(stat -c %u "$dir")" != "0" ]; }; then
+        echo "$dir must be a folder owned by root, not a link." >&2
+        return 1
+    fi
+    chmod 0700 "$dir" || return 1
+    echo "$dir"
+}
+
 # log <message>: prints the message with a time stamp and appends it to the log file.
-# The file is $LOG_FILE, or migrations/<script>.log under APP_BASE_DIR; read at each call.
+# The file is $LOG_FILE, or <migrate_dir>/<script>.log; read at each call.
 log ()
 {
-    local file="${LOG_FILE:-${APP_BASE_DIR:-/var/www/adam}/migrations/$(basename "$0" .sh).log}"
-    mkdir -p "$(dirname "$file")" 2> /dev/null || true
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$file"
+    local file="${LOG_FILE:-}" dir line
+    line="[$(date +'%Y-%m-%d %H:%M:%S')] $1"
+    if [ -z "$file" ]; then
+        if ! dir=$(migrate_dir 2> /dev/null); then
+            echo "$line"
+            return 0
+        fi
+        file="$dir/$(basename "$0" .sh).log"
+    fi
+    echo "$line" | ( umask 077; tee -a "$file" )
 }
 
 warn ()
@@ -77,7 +110,8 @@ adam ()
 }
 
 # ini_get <file> <key>: prints the value of the first line whose key equals <key>, ignoring all
-# whitespace in both, with one pair of surrounding double quotes removed. Exit 1 when absent.
+# whitespace in both. A value in double or single quotes is what lies inside them; an unquoted
+# value ends at the first ";" (PHP's comment) and is trimmed. Exit 1 when absent.
 ini_get ()
 {
     KEY="$2" awk '
@@ -90,8 +124,13 @@ ini_get ()
             if (eq == 0) next
             if (squeeze(substr($0, 1, eq - 1)) != want) next
             v = trim(substr($0, eq + 1))
-            if (length(v) >= 2 && substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"")
-                v = substr(v, 2, length(v) - 2)
+            q = substr(v, 1, 1)
+            if ((q == "\"" || q == "\047") && (end = index(substr(v, 2), q)) > 0) {
+                v = substr(v, 2, end - 1)
+            } else {
+                semi = index(v, ";")
+                if (semi > 0) v = trim(substr(v, 1, semi - 1))
+            }
             print v
             found = 1
             exit
@@ -107,7 +146,8 @@ ini_get ()
 # words such as yes, no, on, off, null, true, false and none as keywords. PHP's ini parser has no
 # faithful way to write a double quote, a backslash or "${" (interpolation) inside quotes, so
 # those values are refused (exit 1) and the file is left alone.
-# The temporary file is created under umask 077, so it is never readable by others.
+# The temporary file is created under umask 077, so it is never readable by others, and with
+# noclobber, so a file or link already at that name is never written through.
 ini_set ()
 {
     local file="$1" section="$2" key="$3" value="$4" tmp="$1.tmp.$$" text
@@ -125,7 +165,7 @@ ini_set ()
         text="\"$value\""
     fi
 
-    if ! ( umask 077; KEY="$key" SECTION="$section" TEXT="$text" awk '
+    if ! ( umask 077; set -o noclobber; KEY="$key" SECTION="$section" TEXT="$text" awk '
         function squeeze(s) { gsub(/[ \t\r]+/, "", s); return s }
         BEGIN { want = squeeze(ENVIRON["KEY"]); sec = ENVIRON["SECTION"]; line = ENVIRON["KEY"] " = " ENVIRON["TEXT"] }
         { lines[++n] = $0 }
@@ -151,13 +191,14 @@ ini_set ()
             }
             for (i = 1; i <= n; i++) print lines[i]
         }
-    ' "$file" > "$tmp" ); then
-        rm -f "$tmp"
+    ' "$file" > "$tmp" ) 2> /dev/null; then
+        [ -L "$tmp" ] || [ ! -f "$tmp" ] || rm -f "$tmp"
+        echo "ini_set: could not write $tmp" >&2
         return 1
     fi
 
     chmod --reference="$file" "$tmp" 2> /dev/null || true
-    if ! chown --reference="$file" "$tmp" 2> /dev/null; then
+    if ! chown -h --reference="$file" "$tmp" 2> /dev/null; then
         # Only root can give a file away. Acceptable when nothing needs to change.
         if [ "$(stat -c %u:%g "$file")" != "$(stat -c %u:%g "$tmp")" ]; then
             rm -f "$tmp"
@@ -166,6 +207,38 @@ ini_set ()
         fi
     fi
     mv "$tmp" "$file"
+}
+
+# with_deploy_lock <command...>: runs the command in a subshell holding deploy.mutex, so a
+# deployment is never half-way through while it runs. The file must already exist (deploy.sh
+# makes it). It is opened for reading only, so this never creates or truncates it, even through a
+# link someone planted. Gives up after DEPLOY_LOCK_WAIT_SECONDS (default 900).
+with_deploy_lock ()
+{
+    local wait="${DEPLOY_LOCK_WAIT_SECONDS:-900}"
+    if [ ! -f "$DEPLOY_MUTEX" ]; then
+        echo "$DEPLOY_MUTEX does not exist. deploy.sh makes it on its first run: run deploy.sh first." >&2
+        return 1
+    fi
+    (
+        flock -w "$wait" 9 || { echo "A deployment still holds $DEPLOY_MUTEX after ${wait}s. Run this again once it has finished." >&2; exit 1; }
+        "$@"
+    ) 9< "$DEPLOY_MUTEX"
+}
+
+# install_into_configs <file> <destination> <owner> <group> <mode>: puts a copy of the file at the
+# destination in a folder the deploy user controls, as root, without following any link there.
+# install removes whatever is at its target and sets owner, group and mode on the open file; the
+# rename then puts it in place at once, so the destination is never half written.
+install_into_configs ()
+{
+    local src="$1" dest="$2" owner="$3" group="$4" mode="$5" tmp
+    tmp="$(dirname "$dest")/.$(basename "$dest").new.$$"
+    if ! install -o "$owner" -g "$group" -m "$mode" -T "$src" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -fT "$tmp" "$dest"
 }
 
 # is_local_db_host <host>: exit 0 when the host is this machine.
@@ -190,12 +263,11 @@ is_local_db_host ()
     return 1
 }
 
-# state_init <domain> <script>: chooses the state file for one move; the folder is 0700.
+# state_init <domain> <script>: chooses the state file for one move, in migrate_dir.
 state_init ()
 {
-    local dir="${APP_BASE_DIR:-/var/www/adam}/migrations"
-    mkdir -p "$dir"
-    chmod 0700 "$dir"
+    local dir
+    dir=$(migrate_dir) || error_exit "Cannot use the folder for the move's state."
     STATE_FILE="$dir/$1.$2.state"
     touch "$STATE_FILE"
 }

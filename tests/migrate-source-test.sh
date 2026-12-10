@@ -79,6 +79,7 @@ INI
 SITE
     echo "$STATUS_LOCAL" > "$BASE/status.json"
     : > "$BASE/fake.log"
+    : > "$BASE/deploy.mutex"
 }
 
 run ()

@@ -118,5 +118,49 @@ esac
 FAKEEOF
 check "table_counts succeeds and sorts when all work" [ "$(run_counts)" = "$(printf 'a 7\nb 7')" ]
 
+# --- 8. print_sql_and_wait names the host from the options file, without my_print_defaults ---
+cat > "$FAKE/mysql" <<'FAKEEOF'
+#!/bin/bash
+exit 0
+FAKEEOF
+printf '#!/bin/bash\nexit 1\n' > "$FAKE/my_print_defaults"; chmod +x "$FAKE/my_print_defaults"
+SQLOUT=$(bash -c "
+    export PATH='$FAKE':\$PATH LOG_FILE='$WORK/t.log'
+    source '$ROOT/lib/common.sh'; source '$ROOT/lib/mysql.sh'
+    echo | MYSQL_INPUT=/dev/stdin print_sql_and_wait '$FILE' 'SELECT 1;'" 2>&1)
+check "print_sql_and_wait names the host from the options file" grep -q "Run this on db.example.com" <<< "$SQLOUT"
+rm -f "$FAKE/my_print_defaults"
+
+# --- 9. wait_for_requests_to_drain ---
+# The fake answers the PROCESSLIST count with the next line of $FAKE_COUNTS (the last line repeats).
+cat > "$FAKE/mysql" <<'FAKEEOF'
+#!/bin/bash
+echo "$*" >> "$FAKE_CALLS"
+n=$(wc -l < "$FAKE_CALLS")
+total=$(wc -l < "$FAKE_COUNTS")
+[ "$n" -le "$total" ] || n=$total
+sed -n "${n}p" "$FAKE_COUNTS"
+FAKEEOF
+drain ()
+{
+    bash -c "
+        export PATH='$FAKE':\$PATH LOG_FILE='$WORK/t.log' FAKE_CALLS='$WORK/calls' FAKE_COUNTS='$WORK/counts'
+        export MIGRATE_DRAIN_GRACE_SECONDS=0 MIGRATE_POLL_SECONDS=1 MIGRATE_DRAIN_WAIT_SECONDS=\${1:-5}
+        source '$ROOT/lib/common.sh'; source '$ROOT/lib/mysql.sh'
+        wait_for_requests_to_drain '$FILE' school.test" _ "$@"
+}
+: > "$WORK/calls"; printf '2\n0\n' > "$WORK/counts"
+drain > "$WORK/drain.out" 2>&1
+check "drain succeeds once the count reaches 0" [ $? -eq 0 ]
+check "drain asks again until the count is 0" [ "$(wc -l < "$WORK/calls")" -eq 2 ]
+check "drain counts busy connections other than its own" grep -q "information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Sleep'" "$WORK/calls"
+check "drain uses the options file" grep -q -- "--defaults-extra-file=$FILE" "$WORK/calls"
+: > "$WORK/calls"; printf '2\n' > "$WORK/counts"
+drain 1 > "$WORK/drain.out" 2>&1
+check "drain fails when requests outlast the wait" [ $? -eq 1 ]
+check "drain names the count" grep -q "2 connection" "$WORK/drain.out"
+check "drain says the school stays closed" grep -q "stays closed" "$WORK/drain.out"
+check "drain says a re-run continues" grep -q "run the same command again" "$WORK/drain.out"
+
 if [ "$FAILURES" -gt 0 ]; then echo "$FAILURES test(s) failed."; exit 1; fi
 echo "All tests passed."

@@ -64,6 +64,17 @@ carry_maintenance_locks "$BASE/missing" "$TO"
 check "missing from folder exits 0" [ $? -eq 0 ]
 check "missing from folder changes nothing" [ -f "$TO/.maintenance.b" ]
 
+# --- 3b. The same release on both sides (current.txt stale) is left alone ---
+new_case
+echo "school-a" > "$FROM/.maintenance.a"
+carry_maintenance_locks "$FROM" "$FROM"
+check "carry onto the same folder exits 0" [ $? -eq 0 ]
+check "carry onto the same folder keeps the lock" holds "$FROM/.maintenance.a" "school-a"
+ln -s "$FROM" "$BASE/live"
+carry_maintenance_locks "$BASE/live" "$FROM"
+check "carry through a link to the same folder exits 0" [ $? -eq 0 ]
+check "carry through a link keeps the lock" holds "$FROM/.maintenance.a" "school-a"
+
 # --- 4. deploy.sh uses it, in the right place ---
 DEPLOY="$ROOT/deploy.sh"
 SOURCE_LINE=$(grep -n 'lib/maintenance.sh' "$DEPLOY" | head -1 | cut -d: -f1)
@@ -95,6 +106,7 @@ new_school ()
     LOG_FILE="$APP_BASE_DIR/test.log"
     TEMP_DIR="$APP_BASE_DIR/temp/"
     mkdir -p "$CONFIGS_DIR" "$LIVE_DIR/database" "$TEMP_DIR"
+    : > "$DEPLOY_MUTEX"
     cat > "$CONFIGS_DIR/config.x.test.ini" <<INI
 [settings]
 settings [ dir_temp ] = "$TEMP_DIR"
@@ -170,6 +182,31 @@ check "close blocks while deploy.mutex is held" [ ! -s "$CALLS" ]
 wait "$CLOSER"
 check "close proceeds once deploy.mutex is released" grep -q 'maintenance:enable' "$CALLS"
 kill "$HOLDER" 2> /dev/null
+
+# --- deploy.mutex is never created, and a missing one refuses the close ---
+new_school
+rm -f "$DEPLOY_MUTEX"
+OUT=$(school_close x.test "Moving" 2>&1)
+check "close fails without deploy.mutex" [ $? -eq 1 ]
+check "close says deploy.mutex is missing" grep -q 'deploy.mutex does not exist' <<< "$OUT"
+check "close does not create deploy.mutex" [ ! -e "$DEPLOY_MUTEX" ]
+check "close does not close the school without the mutex" [ ! -s "$CALLS" ]
+
+# --- a planted link at deploy.mutex is opened for reading only, never truncated ---
+new_school
+echo "precious" > "$APP_BASE_DIR/precious"
+rm -f "$DEPLOY_MUTEX"
+ln -s "$APP_BASE_DIR/precious" "$DEPLOY_MUTEX"
+school_close x.test "Moving" > /dev/null 2>&1
+check "close through a linked mutex leaves its target's contents" holds "$APP_BASE_DIR/precious" "precious"
+
+# --- a configuration without dir_temp is reported as such, not as a running queue worker ---
+new_school
+sed -i '/dir_temp/d' "$CONFIGS_DIR/config.x.test.ini"
+OUT=$(school_close x.test "Moving" 2>&1)
+check "close fails when dir_temp cannot be read" [ $? -eq 1 ]
+check "close names dir_temp" grep -q 'dir_temp' <<< "$OUT"
+check "close does not blame a running queue worker" bash -c '! grep -q "is still running" <<< "$1"' _ "$OUT"
 
 new_school
 cat > "$LIVE_DIR/database/db_mirrors.php" <<'PHP'

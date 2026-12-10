@@ -94,6 +94,22 @@ check "ini_get matches spaced line by unspaced key" equals "$(ini_get "$INI" 'se
 fails "ini_get exits 1 when absent" ini_get "$INI" nothing
 fails "ini_get ignores comments" ini_get "$INI" comment
 
+# A trailing comment is not part of the value; a quoted value keeps what is inside its quotes.
+CINI="$WORK/comments.ini"
+cat > "$CINI" <<'INIEOF'
+[database]
+db_host = mysql1.example.org ; moved 2026-12-10
+db_name = adam_x;old
+db_pass = "a;b" ; the password
+db_user = 'raw;user' ; single quotes
+db_port =   3306   
+INIEOF
+check "ini_get drops a trailing comment from an unquoted value" equals "$(ini_get "$CINI" db_host)" "mysql1.example.org"
+check "ini_get cuts an unquoted value at the first semicolon" equals "$(ini_get "$CINI" db_name)" "adam_x"
+check "ini_get keeps a semicolon inside double quotes, drops the comment" equals "$(ini_get "$CINI" db_pass)" "a;b"
+check "ini_get keeps a semicolon inside single quotes, drops the comment" equals "$(ini_get "$CINI" db_user)" "raw;user"
+check "ini_get trims an unquoted value" equals "$(ini_get "$CINI" db_port)" "3306"
+
 # --- 6. ini_set ---
 BEFORE=$(wc -l < "$INI")
 ini_set "$INI" settings 'settings [ docrep_location ]' /y/
@@ -131,6 +147,16 @@ check "ini_set adds a missing section" equals "$(awk '/^\[/{s=$0} /^thing/{print
 chmod 640 "$INI"
 ini_set "$INI" database db_host 10.0.0.9
 check "ini_set keeps mode 640" equals "$(stat -c %a "$INI")" 640
+
+# A link planted at the temporary name is never written through.
+echo "victim" > "$WORK/victim"
+cp "$INI" "$WORK/before-link.ini"
+ln -s "$WORK/victim" "$INI.tmp.$$"
+ini_set "$INI" database db_host 10.0.0.11 2> /dev/null
+check "ini_set refuses when its temporary name is taken" equals "$?" 1
+check "ini_set does not write through a planted link" equals "$(cat "$WORK/victim")" "victim"
+check "ini_set leaves the file alone then" cmp -s "$INI" "$WORK/before-link.ini"
+rm -f "$INI.tmp.$$"
 
 # umask: the temporary file is never more permissive than the target
 chmod 600 "$INI"
@@ -199,6 +225,53 @@ check "the failed step is not recorded" equals "$(grep -c '^mid$' "$APP_BASE_DIR
 state_reset
 step first bump one
 check "state_reset lets a step run again" equals "$(wc -l < "$COUNT_FILE")" 3
+
+# --- 9. ADAM_MIGRATE_LOG_DIR moves the log and the state out of APP_BASE_DIR ---
+(
+    unset LOG_FILE
+    export ADAM_MIGRATE_LOG_DIR="$WORK/rootlog"
+    log "to the seam" > /dev/null
+    state_init seam.test migrate
+    echo "$STATE_FILE" > "$WORK/seam.state"
+)
+check "migrate_dir is created 0700" equals "$(stat -c %a "$WORK/rootlog")" 700
+check "log writes into ADAM_MIGRATE_LOG_DIR" grep -q "to the seam" "$WORK/rootlog/$(basename "$0" .sh).log"
+check "the log file is 0600" equals "$(stat -c %a "$WORK/rootlog/$(basename "$0" .sh).log")" 600
+check "state_init uses ADAM_MIGRATE_LOG_DIR" equals "$(cat "$WORK/seam.state")" "$WORK/rootlog/seam.test.migrate.state"
+check "migrate_dir is APP_BASE_DIR/migrations when not root" equals "$(unset ADAM_MIGRATE_LOG_DIR; migrate_dir)" "$APP_BASE_DIR/migrations"
+
+# --- 10. with_deploy_lock ---
+DEPLOY_MUTEX="$WORK/locks/deploy.mutex"
+mkdir -p "$WORK/locks"
+with_deploy_lock true 2> "$WORK/lock.err"
+check "with_deploy_lock refuses a missing deploy.mutex" equals "$?" 1
+check "with_deploy_lock says what is missing" grep -q "does not exist" "$WORK/lock.err"
+check "with_deploy_lock does not create deploy.mutex" [ ! -e "$DEPLOY_MUTEX" ]
+: > "$DEPLOY_MUTEX"
+check "with_deploy_lock runs the command" equals "$(with_deploy_lock echo ran)" "ran"
+flock "$DEPLOY_MUTEX" sleep 3 &
+HOLDER=$!
+sleep 0.3
+DEPLOY_LOCK_WAIT_SECONDS=1 with_deploy_lock echo ran > "$WORK/lock.out" 2> "$WORK/lock.err"
+check "with_deploy_lock gives up after the wait" equals "$?" 1
+check "with_deploy_lock says a deployment holds the lock" grep -q "still holds" "$WORK/lock.err"
+check "with_deploy_lock did not run the command" [ ! -s "$WORK/lock.out" ]
+kill "$HOLDER" 2> /dev/null
+wait "$HOLDER" 2> /dev/null
+
+# --- 11. install_into_configs: owner, group and mode set before the file appears; links replaced, not followed ---
+DEST_DIR="$WORK/cfgdir"
+mkdir -p "$DEST_DIR"
+echo "new" > "$WORK/staged"
+echo "victim" > "$WORK/victim2"
+ln -s "$WORK/victim2" "$DEST_DIR/config.x.ini"
+install_into_configs "$WORK/staged" "$DEST_DIR/config.x.ini" "$(id -un)" "$(id -gn)" 0640
+check "install_into_configs exits 0" equals "$?" 0
+check "install_into_configs replaces a link with a file" [ -f "$DEST_DIR/config.x.ini" ] && [ ! -L "$DEST_DIR/config.x.ini" ]
+check "install_into_configs does not write through the link" equals "$(cat "$WORK/victim2")" "victim"
+check "install_into_configs writes the content" equals "$(cat "$DEST_DIR/config.x.ini")" "new"
+check "install_into_configs sets the mode" equals "$(stat -c %a "$DEST_DIR/config.x.ini")" 640
+check "install_into_configs leaves no temporary file" equals "$(ls -A "$DEST_DIR" | wc -l)" 1
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."

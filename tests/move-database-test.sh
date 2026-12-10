@@ -165,6 +165,7 @@ rerun_case ()
     new_case
     echo 'settings[dir_temp] = "/nonexistent/"' >> "$BASE/configs/config.$DOMAIN.ini"
     mkdir -p "$BASE/migrations"
+    : > "$BASE/deploy.mutex"
     printf 'create\nclose\ncopy\n' > "$BASE/migrations/$DOMAIN.move-database.state"
     export FAKE_LOG_DIR="$BASE"
     rm -f "$BASE/dump.log" "$BASE/adam.log"

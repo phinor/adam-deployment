@@ -124,7 +124,7 @@ print_sql_and_wait ()
 {
     local file="$1" sql="$2" host
 
-    host=$(my_print_defaults --defaults-extra-file="$file" client | sed -n 's/^--host=//p' | head -n 1)
+    host=$(sed -n 's/^host=//p' "$file" | head -n 1)
     echo "------------------------------------------------------------" >&2
     echo "Run this on ${host:-the database server} as an administrator:" >&2
     echo "" >&2
@@ -137,6 +137,41 @@ print_sql_and_wait ()
             return 0
         fi
         echo "Login still fails: $MYSQL_LAST_ERROR" >&2
+    done
+}
+
+# wait_for_requests_to_drain <options-file> <domain>: run after closing a school, before copying
+# anything. A web request that passed ADAM's maintenance check just before the lock was written
+# still runs, and may still write. Waits MIGRATE_DRAIN_GRACE_SECONDS (30), then counts the login's
+# other connections that are not idle every MIGRATE_POLL_SECONDS (5) until none is left, for at
+# most MIGRATE_DRAIN_WAIT_SECONDS (600). Without the PROCESS privilege a login sees only the
+# connections of its own user name, which are the school's. Exits 1 on timeout; the school stays
+# closed.
+wait_for_requests_to_drain ()
+{
+    local file="$1" domain="$2"
+    local grace="${MIGRATE_DRAIN_GRACE_SECONDS:-30}" poll="${MIGRATE_POLL_SECONDS:-5}"
+    local limit="${MIGRATE_DRAIN_WAIT_SECONDS:-600}" start count busy=""
+
+    log "Waiting ${grace}s for requests to $domain that began before the close..."
+    sleep "$grace"
+    start=$(date +%s)
+    while true; do
+        if count=$(mysql --defaults-extra-file="$file" --batch --skip-column-names -e \
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Sleep'" 2> /dev/null) && \
+           [[ "$count" =~ ^[0-9]+$ ]]; then
+            if [ "$count" -eq 0 ]; then
+                log "No request to $domain is still at work in its database."
+                return 0
+            fi
+            busy="$count connection(s) of the school's database user are still at work"
+        else
+            busy="the school's database connections could not be counted"
+        fi
+        if [ $(( $(date +%s) - start )) -ge "$limit" ]; then
+            error_exit "$domain is closed, but after ${limit}s $busy. Nothing was copied. The school stays closed; once they have finished, run the same command again to continue."
+        fi
+        sleep "$poll"
     done
 }
 
