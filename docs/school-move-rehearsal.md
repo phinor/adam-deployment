@@ -33,7 +33,9 @@ Run this with the operator on scratch machines before the first real move. Write
 
 - [ ] On B: `sudo ./move-school.sh <domain> --from <user>@A`
   Look for: one sudo password prompt on A; `/etc/sudoers.d/adam-migrate` and `/usr/local/lib/adam-migrate/` exist on A
-  during the move; the documents check passes while A is still open; the school closes on B before it closes on A.
+  during the move, and the sudoers file names `rsync-sender`, not rsync; `systemctl list-timers` on A shows
+  `adam-migrate-expire-<domain>`; the documents check passes while A is still open; the school closes on B before it
+  closes on A; the script then waits for requests to drain before the final copy.
   Result:
 - [ ] At the DNS prompt, check both servers.
   Look for: closed on both; the school never answers as open on both at once.
@@ -42,8 +44,8 @@ Run this with the operator on scratch machines before the first real move. Write
   Look for: certificate issued; the cron line is installed on B; the school opens on B; the final output prints the
   rollback and clean-up lists.
   Result:
-- [ ] On A after the move: `ls /etc/sudoers.d/adam-migrate /usr/local/lib/adam-migrate`
-  Look for: both are gone after `retire`.
+- [ ] On A after the move: `ls /etc/sudoers.d/adam-migrate /usr/local/lib/adam-migrate` and `systemctl list-timers`
+  Look for: both are gone after `retire`, and so is the expiry timer.
   Result:
 - [ ] On A: `sudo crontab -u www-data -l` and `a2query -s`
   Look for: the school's cron line is commented with "# moved to"; the Apache site is disabled; the configuration and
@@ -52,11 +54,19 @@ Run this with the operator on scratch machines before the first real move. Write
 - [ ] On A and B: `ls -ld <APP_BASE_DIR>/configs/replaced <APP_BASE_DIR>/configs/retired`
   Look for: both owned by the deploy user, not root.
   Result:
-- [ ] On B, run `./deploy.sh` after the move (push a trivial release, or remove `current.txt` on a scratch machine).
+- [ ] On B, run `./deploy.sh` after the move (publish a trivial release first).
   Look for: the deployment succeeds and the school is still open and linked to its configuration.
   Result:
 - [ ] On A, run `./deploy.sh` after the move.
   Look for: the deployment succeeds and the school is not served again.
+  Result:
+
+- [ ] On A, as the SSH user during a move: `sudo -n /usr/local/lib/adam-migrate/rsync-sender --server --sender
+  --log-file=/tmp/x -e.LsfxCIvu . /etc/` and the same with `/etc/shadow` as the only path.
+  Look for: both refused, nothing written to `/tmp/x`.
+  Result:
+- [ ] Make Certbot fail on purpose (point one alias elsewhere). At the menu, leave that alias out.
+  Look for: the certificate is issued for the other names.
   Result:
 
 ## Abort
@@ -88,8 +98,8 @@ Run this with the operator on scratch machines before the first real move. Write
   Look for: the move carries on, or stops with a message that names the state of each server.
   Result:
 - [ ] Outside tmux, start a move. During the copy, kill the SSH session to B.
-  Look for: the script reports the state of each server (the hang-up is treated as a failure); run the same command
-  again and it resumes. If the move stopped, `/etc/sudoers.d/adam-migrate` and `/usr/local/lib/adam-migrate/` on A are
+  Look for: the script reports the state of each server (the hang-up is treated as a failure; the report is also in
+  `/var/log/adam-migrate/move-school.log`); run the same command again and it resumes. If the move stopped, `/etc/sudoers.d/adam-migrate` and `/usr/local/lib/adam-migrate/` on A are
   gone or the next run installs them again.
   Result:
 - [ ] Kill the SSH session to B after the source closed.

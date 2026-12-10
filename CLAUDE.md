@@ -16,7 +16,9 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 - **`install-composer.sh`** / **`install-wkhtmltopdf.sh`** — Dependency installers with checksum validation.
 - **`move-database.sh`** — Moves one school's local MySQL database to mysql1/mysql3 (run as root on the school's server). Closes the school, copies, verifies row counts, repoints the configuration, runs `schema:refresh`. Resumable by step.
 - **`move-school.sh`** / **`migrate-source.sh`** — Move a school to another web server. `move-school.sh` runs on the destination; it calls `migrate-source.sh` (the source's half) over SSH with sudo. Resumable by step; `--abort` works until the DNS step. See "Moving a school" in README.md.
-- **`lib/`** — Shared Bash functions: `common.sh` (logging, `deploy.conf` loading, ini helpers), `maintenance.sh` (close/open a school, carry locks across releases), `mysql.sh` (connections, TLS, grants).
+- **`rsync-sender.sh`** — Installed on the source by `migrate-source.sh prepare` as `rsync-sender`: the only rsync the move may run as root there. It allows only sender options and the school's own folders.
+- **`lib/`** — Shared Bash functions: `common.sh` (logging, `deploy.conf` loading, ini helpers, `with_deploy_lock`, `install_into_configs`), `maintenance.sh` (close/open a school, carry locks across releases, find the `deploy.sh` cron runs), `mysql.sh` (connections, TLS, grants, waiting for requests to drain).
+- **Root and the deploy user's folders** — The move scripts run as root, but `APP_BASE_DIR` and `configs/` belong to the deploy user. Root never writes, chowns or chmods there except through `install_into_configs` (or as the deploy user, with `sudo -u`); `deploy.mutex` is opened read-only and must exist; logs and state go to the root-owned `/var/log/adam-migrate/`.
 - **`tests/*-test.sh`** — Plain Bash tests for the scripts and `lib/`.
 - **`docs/school-move-rehearsal.md`** — Checklist for rehearsing a school move on scratch machines.
 - **`serverconfig/`** — Modular server setup scripts:

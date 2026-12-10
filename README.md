@@ -61,8 +61,9 @@ what state the school is in. Run the same command again to resume at the failed 
 
 - The ADAM release on the school's server must include `schema:refresh` (ADAM branch `feature/schema-refresh`, not yet
   released). `move-database.sh` needs it.
-- The source server must run a `deploy.sh` that carries maintenance locks across releases. Without it, a deployment on
-  the source reopens a closed school.
+- Every `deploy.sh` that cron runs on the source and on the destination must carry maintenance locks across releases.
+  Without it, a deployment reopens a closed school. The scripts find those files in the crontabs of the deploy user and
+  root. If no crontab on the source runs `deploy.sh`, give `--source-checkout <path>` with the source's deploy checkout.
 - Your SSH key must reach the source server, and your account there must have sudo. `move-school.sh` runs on the
   destination as root (through sudo from your own account) and uses your key to reach the source.
 - This checkout must exist on the source as well. Its `migrate-source.sh` is the source's half of the move.
@@ -70,6 +71,8 @@ what state the school is in. Run the same command again to resume at the failed 
   the database server offers it. If it does not, the script asks you to type `yes` before it sends data unencrypted.
 - Run both scripts inside `tmux` or `screen`. The copies can take a long time, and a dropped SSH session stops the move
   part-way.
+- Run as root, the scripts keep their logs, step records and copies of replaced configurations in
+  `/var/log/adam-migrate/`, which only root can read.
 
 ### 1. Move the database
 
@@ -82,7 +85,8 @@ Run it as root on the server that hosts the school. The script:
 
 1. Prints SQL to create the database and user on the target. You run that SQL by hand on the database server, then
    press Enter.
-2. Closes the school (maintenance mode) and copies the data.
+2. Closes the school (maintenance mode), waits for requests that began before the close to finish (30 seconds at
+   least, 10 minutes at most), and copies the data.
 3. Compares row counts for every table.
 4. Points the school's configuration at the new database and runs `schema:refresh` to restore views, triggers and the
    procedure.
@@ -90,7 +94,8 @@ Run it as root on the server that hosts the school. The script:
 
 The school stays closed if a step fails. The old local database is not touched, so you can roll back by pointing
 `db_host`, `db_name`, `db_user` and `db_pass` in the configuration back at it, until the school writes new data. The
-script prints the SQL that drops the old database. Run that SQL after a few weeks.
+old configuration is kept in `/var/log/adam-migrate/`. The script prints the SQL that drops the old database. Run that
+SQL after a few weeks.
 
 `--restart` forgets the steps already done and starts over.
 
@@ -101,13 +106,25 @@ Run on the destination server. The school's database must already be on a MySQL 
 ```bash
 sudo ./move-school.sh school.adam.co.za --from deployuser@oldserver.adam.co.za
 sudo ./move-school.sh school.adam.co.za --from oldserver --school schoolname    # folder name under /var/webdata/adam
+sudo ./move-school.sh school.adam.co.za --from oldserver --source-checkout /home/deployer/deploy
 ```
 
-First, the script runs `migrate-source.sh prepare` on the source. You type your sudo password on the source once. It
-installs a root-owned copy of the helper in `/usr/local/lib/adam-migrate/` and a sudoers file,
-`/etc/sudoers.d/adam-migrate`. The file allows your account to run only `inspect`, `keyring`, `close`, `reopen`,
-`retire` and `finish` of that helper, and `rsync --server --sender`. The `retire` and `finish` steps remove the helper
-and the sudoers file again.
+First, the script runs `migrate-source.sh prepare` on the source, from the deploy checkout that the source's crontab
+runs (or the one `--source-checkout` names). You type your sudo password on the source once. It installs a root-owned
+copy of the helper in `/usr/local/lib/adam-migrate/` and a sudoers file, `/etc/sudoers.d/adam-migrate`. The file
+allows your account to run only `inspect`, `keyring`, `close`, `reopen`, `retire` and `finish` of that helper, and
+its `rsync-sender`.
+
+- **rsync-sender** is the only rsync that runs as root on the source. It runs `rsync --server --sender` only with the
+  short options rsync makes for this move's copies, and only for the school's documents folder, backup folder,
+  configuration and keyring, as `prepare` found them. Any other option or path is refused. The sudoers file never
+  names rsync itself, whose options could write files as root.
+- **24-hour expiry.** `prepare` starts a systemd timer, `adam-migrate-expire-<domain>`, that runs `finish` after 24
+  hours. `retire` and `finish` remove the helper and the sudoers file at once and cancel the timer. Without
+  `systemd-run`, `prepare` warns that the rule does not expire by itself.
+- If your account on the source owns the `configs` folder, it is the deploy account, and `prepare` warns: for the
+  length of the move the passwordless entries belong to the deploy account. Use another account with sudo if you
+  can.
 
 Then the script:
 
@@ -116,14 +133,18 @@ Then the script:
 3. Writes the school's configuration here and links it into `live`.
 4. Checks that every document the database lists is present here, while the source is still open. A missing document
    stops the move before any downtime.
-5. Closes the school here, then closes it on the source. The school is never open on both servers.
+5. Warns about any of the school's names that does not resolve, then closes the school here and on the source. The
+   school is never open on both servers. It waits until no request that began before the close is still at work in
+   the database (30 seconds at least, 10 minutes at most; otherwise it stops and the school stays closed).
 6. Copies the documents again, briefly, and checks the keyring, the schema and the documents.
-7. Asks you to switch DNS (see below), then asks Certbot for the certificate.
+7. Asks you to switch DNS (see below), listing every name the certificate will cover, then asks Certbot for the
+   certificate. If Certbot fails, you choose: try again, leave out some aliases and try again, or carry on over HTTP
+   only. The last prints the `certbot` command to run once DNS points here.
 8. Installs the cron entry, retires the school on the source (configuration, keyring, Apache site and cron line move
    aside; the school stays closed there), and opens the school here.
 
-`--abort` reopens the school on the source and removes what this move created here. It works only before the DNS step.
-Copied data stays on the destination until you remove it. `--restart` starts over, but the script refuses it once the
+`--abort` removes what this move created here and, if the move had begun to close the source, reopens the school
+there. It works only before the DNS step. Copied data stays on the destination until you remove it. `--restart` starts over, but the script refuses it once the
 move has created files here or closed the source: use `--abort` first.
 
 At the end, the script prints how to roll back and what to clean up.
@@ -135,7 +156,8 @@ At the end, the script prints how to roll back and what to clean up.
 - If a name is a Cloudflare custom origin, add a temporary Configuration Rule before the certificate step: when
   `http.host eq "<that name>"`, set SSL to Full. Without it, Let's Encrypt gets error 526. Delete the rule when the
   script has finished.
-- If a hang-up stops the script, run the same command again.
+- If a hang-up stops the script, read the state report it printed last (in the terminal, or in
+  `/var/log/adam-migrate/`): it says whether each server is open or closed. Then run the same command again.
 
 ### Clean-up after a few weeks
 
@@ -144,7 +166,9 @@ When the school has run on the new server for a while, run the commands the scri
 - On the source: remove the retired folder `configs/retired/<date>`, the Apache site files, the certificate
   (`certbot delete --cert-name <domain>`) and the old documents, backup and temp folders.
 - On the database server: drop the source's database user for the old server address.
-- On the old database server (after `move-database.sh`): drop the old database and user.
+- On the new server: `php adam secrets:check --config=<domain> --forget=<source host name>`, so key rotation stops
+  waiting for the source's keyring report.
+- On the school's server (after `move-database.sh`): drop the old local database and user.
 - In Cloudflare: delete the temporary rule.
 
 ### Tests
