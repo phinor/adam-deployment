@@ -68,6 +68,17 @@ if [ -z "$sub" ]; then
     exit 0
 fi
 echo "remote $sub $*" >> "$FAKE_LOG"
+# A retired source has no configuration left to close.
+if [ "$sub" = "close" ] && [ -e "$FAKE_RETIRED" ]; then
+    echo "No configuration for $FAKE_DOMAIN" >&2
+    exit 1
+fi
+[ "$sub" = "close" ] && [ -n "${FAKE_SLEEP_CLOSE:-}" ] && sleep 20
+if [ "$sub" = "retire" ]; then
+    touch "$FAKE_RETIRED"
+    # The work is done but the answer never arrives (the connection drops).
+    [ -n "${FAKE_LOSE_RETIRE:-}" ] && exit 255
+fi
 fail_var="FAKE_FAIL_${sub^^}"
 if [ -n "${!fail_var:-}" ]; then
     echo "${!fail_var}" >&2
@@ -111,7 +122,14 @@ case "$1" in
     maintenance:enable) touch "$FAKE_LIVE/.maintenance.$FAKE_DOMAIN" ;;
     maintenance:disable) rm -f "$FAKE_LIVE/.maintenance.$FAKE_DOMAIN" ;;
     schema:status) echo "Schema is up to date" ;;
-    docrep:storage-status) echo '{"stores":{},"documents":{"local":2},"target":"local","verification":{"checked":2,"present":2,"missing":[]}}' ;;
+    secrets:check) [ -n "${FAKE_FAIL_SECRETS:-}" ] && exit 1 ;;
+    docrep:storage-status)
+        if [ -n "${FAKE_MISSING:-}" ]; then
+            echo '{"stores":{},"documents":{"local":2},"target":"local","verification":{"checked":2,"present":1,"missing":[{"id":17,"path":"2026/doc17.pdf"}]}}'
+        else
+            echo '{"stores":{},"documents":{"local":2},"target":"local","verification":{"checked":2,"present":2,"missing":[]}}'
+        fi
+        ;;
 esac
 exit 0
 FAKE
@@ -130,6 +148,14 @@ for a in "$@"; do
     [ "$a" = "-l" ] && { cat "$FAKE_CRON" 2> /dev/null; exit 0; }
     [ "$a" = "-" ] && { cat > "$FAKE_CRON"; exit 0; }
 done
+FAKE
+
+# sudo: logs, drops "-u <user>" and runs the rest as this user.
+cat > "$WORK/bin/sudo" <<'FAKE'
+#!/bin/bash
+echo "sudo $*" >> "$FAKE_LOG"
+[ "$1" = "-u" ] && shift 2
+exec "$@"
 FAKE
 
 for c in a2ensite a2dissite apache2ctl service certbot; do
@@ -213,19 +239,35 @@ new_case ()
 }
 
 # run_move <args...>: runs the script with every seam set; output in $OUT, status in $STATUS.
-run_move ()
+move_env ()
 {
+    ENV=(APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" MOVE_ALLOW_NON_ROOT=1 SUDO_USER="$ME"
+        MOVE_REMOTE_CMD="$WORK/fake-remote" MOVE_RSYNC_CMD="$WORK/fake-rsync"
+        MOVE_WEBDATA_DIR="$BASE/webdata" MOVE_APACHE_DIR="$BASE/sites-available"
+        MOVE_WEB_OWNER="$ME:$MY_GROUP" CONFIGS_GROUP="$MY_GROUP" ADAM_KEYRING_GROUP="$MY_GROUP"
+        FAKE_LOG="$BASE/fake.log" FAKE_INSPECT="$BASE/inspect.txt" FAKE_SRC_ROOT="$SRC"
+        FAKE_DOMAIN="$DOMAIN" FAKE_CRON="$BASE/cron" FAKE_LIVE="$BASE/live" FAKE_RETIRED="$BASE/retired"
+        PATH="$WORK/bin:$PATH")
     OUT="$BASE/out.txt"
     printf '\n\n\n\n\n\n\n\n' > "$BASE/input"
-    APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" MOVE_ALLOW_NON_ROOT=1 SUDO_USER="$ME" \
-        MOVE_REMOTE_CMD="$WORK/fake-remote" MOVE_RSYNC_CMD="$WORK/fake-rsync" \
-        MOVE_WEBDATA_DIR="$BASE/webdata" MOVE_APACHE_DIR="$BASE/sites-available" \
-        MOVE_WEB_OWNER="$ME:$MY_GROUP" CONFIGS_GROUP="$MY_GROUP" ADAM_KEYRING_GROUP="$MY_GROUP" \
-        FAKE_LOG="$BASE/fake.log" FAKE_INSPECT="$BASE/inspect.txt" FAKE_SRC_ROOT="$SRC" \
-        FAKE_DOMAIN="$DOMAIN" FAKE_CRON="$BASE/cron" FAKE_LIVE="$BASE/live" \
-        PATH="$WORK/bin:$PATH" \
-        bash "$SCRIPT" "$@" > "$OUT" 2>&1 < "$BASE/input"
+}
+
+run_move ()
+{
+    move_env
+    env "${ENV[@]}" bash "$SCRIPT" "$@" > "$OUT" 2>&1 < "$BASE/input"
     STATUS=$?
+}
+
+# wait_for <file> <text>: up to 10 seconds.
+wait_for ()
+{
+    local i
+    for i in $(seq 1 100); do
+        grep -qF -- "$2" "$1" 2> /dev/null && return 0
+        sleep 0.1
+    done
+    return 1
 }
 
 # refused <description> <expected text> [key=value...]: inspect answers with the replacements;
@@ -309,6 +351,7 @@ check "the source is asked for a keyring" contains "$LOG" "remote keyring"
 check "configuration copied from the path inspect reported" contains "$LOG" ":/srv/adam/configs/config.$DOMAIN.ini"
 check "keyring copied from the path keyring reported" contains "$LOG" ":/srv/adam/configs/keyring.$DOMAIN.ini"
 check "configuration written" [ -f "$CONF" ]
+check "sync-configs.sh runs as the owner of configs" contains "$LOG" "sudo -u $ME $(readlink -f "$ROOT")/sync-configs.sh $BASE/configs"
 check "configuration linked into live" [ "$(readlink "$BASE/live/config.$DOMAIN.ini")" = "$CONF" ]
 check "docrep_location rewritten" has_line "$CONF" "settings [ docrep_location ] = \"$BASE/webdata/adam/school/docrep/\""
 check "dir_temp rewritten (unspaced key)" has_line "$CONF" "settings [ dir_temp ] = \"$BASE/webdata/temp/school/\""
@@ -365,19 +408,43 @@ check "re-run still runs the steps not recorded" contains "$BASE/fake.log" "remo
 # A run that failed after the close: the next run closes both copies again and repeats the
 # final copy and the checks, because someone may have reopened the school in between.
 new_case
-FAKE_FAIL_RETIRE="retire: no route" run_move "$DOMAIN" --from "$FROM"
-check "failed retire exits 1" [ "$STATUS" -eq 1 ]
-check "failed retire never opens this copy" lacks "$BASE/fake.log" "adam maintenance:disable"
+FAKE_FAIL_SECRETS=1 run_move "$DOMAIN" --from "$FROM"
+check "failed secrets:check exits 1" [ "$STATUS" -eq 1 ]
+check "failed secrets:check never opens this copy" lacks "$BASE/fake.log" "adam maintenance:disable"
 : > "$BASE/fake.log"
 run_move "$DOMAIN" --from "$FROM"
-check "re-run after a failed retire exits 0" [ "$STATUS" -eq 0 ]
+check "re-run after a failed check exits 0" [ "$STATUS" -eq 0 ]
 check "re-run closes this copy again" contains "$BASE/fake.log" "adam maintenance:enable"
 check "re-run closes the source again" contains "$BASE/fake.log" "remote close"
 check "re-run repeats the final copy" contains "$BASE/fake.log" "--delete"
 check "re-run repeats the checks" contains "$BASE/fake.log" "adam schema:status"
-check "re-run does not ask for the certificate again" lacks "$BASE/fake.log" "certbot"
 check "re-run: the source is closed before this copy opens" before "$BASE/fake.log" "remote close" "adam maintenance:disable"
 check "re-run: retire is the last remote call" last_remote_is "$BASE/fake.log" "retire"
+
+# A retire that half-failed (configuration moved, then an error) or whose answer was lost: the
+# source cannot be closed again, so the re-run calls retire again and carries on to open.
+for how in FAKE_FAIL_RETIRE FAKE_LOSE_RETIRE; do
+    new_case
+    if [ "$how" = FAKE_FAIL_RETIRE ]; then
+        FAKE_FAIL_RETIRE="retire: apache2ctl configtest failed" run_move "$DOMAIN" --from "$FROM"
+    else
+        FAKE_LOSE_RETIRE=1 run_move "$DOMAIN" --from "$FROM"
+    fi
+    check "$how: exits 1" [ "$STATUS" -eq 1 ]
+    check "$how: this copy stays closed" lacks "$BASE/fake.log" "adam maintenance:disable"
+    check "$how: the state says retire was under way" has_line "$STATE" "retiring"
+    check "$how: the state report says the source is being retired" contains "$OUT" "being retired"
+    : > "$BASE/fake.log"
+    run_move "$DOMAIN" --from "$FROM"
+    check "$how: re-run exits 0" [ "$STATUS" -eq 0 ]
+    check "$how: re-run does not close the retired source" lacks "$BASE/fake.log" "remote close"
+    check "$how: re-run does not copy again" lacks "$BASE/fake.log" "--delete"
+    check "$how: re-run does not ask for the certificate again" lacks "$BASE/fake.log" "certbot"
+    check "$how: re-run prepares again (the rule went with the failed run)" contains "$BASE/fake.log" "remote prepare"
+    check "$how: re-run calls retire again, last" last_remote_is "$BASE/fake.log" "retire"
+    check "$how: re-run opens this copy" contains "$BASE/fake.log" "adam maintenance:disable"
+    check "$how: every step recorded" has_line "$STATE" "health"
+done
 
 new_case
 mkdir -p "$BASE/migrations"
@@ -435,6 +502,69 @@ check "abort after dns exits 1" [ "$STATUS" -eq 1 ]
 check "abort after dns says the move is past the DNS switch" contains "$OUT" "past the DNS switch"
 check "abort after dns does not reopen the source" lacks "$BASE/fake.log" "remote reopen"
 check "abort after dns keeps the state" has_line "$STATE" "dns"
+
+# --- 8. Documents missing before the close stop the move while the source is open ---
+new_case
+FAKE_MISSING=1 run_move "$DOMAIN" --from "$FROM"
+check "missing documents before the close: exits 1" [ "$STATUS" -eq 1 ]
+check "missing documents before the close: the source is never closed" lacks "$BASE/fake.log" "remote close"
+check "missing documents before the close: names the document" contains "$OUT" "2026/doc17.pdf"
+check "missing documents before the close: says the source is still open" contains "$OUT" "still OPEN"
+check "missing documents before the close: removes the sudoers rule" contains "$BASE/fake.log" "remote finish"
+check "missing documents before the close: forgets the warm copy" lacks_line "$STATE" "warm_copy"
+check "missing documents before the close: the state report says the source is open" contains "$OUT" "open, serving the school"
+: > "$BASE/fake.log"
+run_move "$DOMAIN" --from "$FROM"
+check "after the fix, the re-run exits 0" [ "$STATUS" -eq 0 ]
+check "after the fix, the re-run copies warm again" contains "$BASE/fake.log" "rsync -aH --info=progress2 -e sudo -u $ME ssh --rsync-path=sudo -n rsync --exclude=/thumbs/ deployer"
+
+# --- 9. --restart part-way through ---
+for done_step in config_written close; do
+    new_case
+    mkdir -p "$BASE/migrations"
+    printf 'prepare\ninspect\n%s\n' "$done_step" > "$STATE"
+    run_move "$DOMAIN" --from "$FROM" --restart
+    check "--restart after $done_step: exits 1" [ "$STATUS" -eq 1 ]
+    check "--restart after $done_step: says to abort first" contains "$OUT" "--abort first"
+    check "--restart after $done_step: keeps the state" has_line "$STATE" "$done_step"
+    check "--restart after $done_step: calls nothing on the source" lacks "$BASE/fake.log" "remote"
+done
+new_case
+mkdir -p "$BASE/migrations"
+printf 'prepare\ninspect\nclose\ndns\n' > "$STATE"
+run_move "$DOMAIN" --from "$FROM" --restart
+check "--restart after dns: exits 1" [ "$STATUS" -eq 1 ]
+check "--restart after dns: says the move is past the DNS switch" contains "$OUT" "past the DNS switch"
+check "--restart after dns: keeps the state" has_line "$STATE" "dns"
+new_case
+mkdir -p "$BASE/migrations"
+printf 'prepare\ninspect\n' > "$STATE"
+run_move "$DOMAIN" --from "$FROM" --restart
+check "--restart before anything changed: allowed, and the move completes" [ "$STATUS" -eq 0 ]
+check "--restart before anything changed: inspects again" contains "$BASE/fake.log" "remote inspect"
+
+# --- 10. A hang-up or termination still removes the rule and reports the state ---
+if command -v setsid > /dev/null; then
+    for sig in HUP TERM; do
+        new_case
+        move_env
+        setsid env "${ENV[@]}" FAKE_SLEEP_CLOSE=1 bash "$SCRIPT" "$DOMAIN" --from "$FROM" > "$OUT" 2>&1 < "$BASE/input" &
+        pid=$!
+        if wait_for "$BASE/fake.log" "remote close"; then
+            sleep 0.3
+            kill -"$sig" -- -"$pid" 2> /dev/null || kill -"$sig" "$pid"
+        fi
+        wait "$pid"
+        rc=$?
+        check "SIG$sig during the close: exits non-zero" [ "$rc" -ne 0 ]
+        check "SIG$sig during the close: removes the sudoers rule" contains "$BASE/fake.log" "remote finish"
+        check "SIG$sig during the close: forgets prepare" lacks_line "$STATE" "prepare"
+        check "SIG$sig during the close: reports the state" contains "$OUT" "The move of $DOMAIN stopped."
+        check "SIG$sig during the close: never reopens the source" lacks "$BASE/fake.log" "remote reopen"
+    done
+else
+    echo "skip: setsid is not installed, so the signal tests cannot run."
+fi
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."

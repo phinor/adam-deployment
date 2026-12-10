@@ -37,7 +37,11 @@ Usage: sudo $0 <domain> --from <ssh-destination> [--school <folder>] [--abort] [
                    follows the standard layout; otherwise asked for)
   --abort          before the DNS step only: reopen the school on the source and remove what this
                    move created here (copied data stays)
-  --restart        forget the steps already done and start over
+  --restart        forget the steps already done and start over (refused once this server has
+                   the configuration or the source has been closed: --abort first)
+
+Run it inside tmux or screen: the copies and the close can take a long time, and a dropped SSH
+session stops the move part-way.
 USAGE
 }
 
@@ -113,6 +117,13 @@ VARS_FILE="$MIGRATIONS_DIR/$DOMAIN.$SCRIPT_NAME.vars"
 
 state_init "$DOMAIN" "$SCRIPT_NAME"
 if [ "$RESTART" -eq 1 ]; then
+    # Forgetting these would leave the source closed, or files here, with nothing to undo them.
+    if grep -qxE 'dns|retiring|retire' "$STATE_FILE"; then
+        error_exit "The move of $DOMAIN is past the DNS switch: --restart is refused. Run the same command without --restart to finish it, or finish it by hand."
+    fi
+    if grep -qxE 'config_written|site_written|close' "$STATE_FILE"; then
+        error_exit "The move of $DOMAIN has already set up this server or closed the source: --restart is refused. Run it with --abort first, then start again."
+    fi
     state_reset
     rm -f "$INSPECT_FILE" "$VARS_FILE"
     log "Restarting: forgot the steps recorded for $DOMAIN." > /dev/null
@@ -219,9 +230,13 @@ with_deploy_lock ()
     fi
 }
 
+# link_config: runs sync-configs.sh as the owner of $CONFIGS_DIR. Run as root it could create
+# configs/replaced/ owned by root, and deploy.sh (the deploy user) could no longer write there.
 link_config ()
 {
-    with_deploy_lock "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" > /dev/null || \
+    local owner
+    owner=$(configs_owner)
+    with_deploy_lock sudo -u "$owner" "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" > /dev/null || \
         error_exit "sync-configs.sh failed."
 }
 
@@ -241,7 +256,9 @@ SOURCE_CLOSING=0
 print_state ()
 {
     local src dst
-    if has_step retire; then
+    if has_step retiring && ! has_step retire; then
+        src="CLOSED and being retired: its configuration may already be in configs/retired/. A re-run calls retire again."
+    elif has_step retire; then
         src="RETIRED: closed, its configuration moved to configs/retired/ and its cron line commented out."
     elif has_step close || [ "$SOURCE_CLOSING" -eq 1 ]; then
         src="CLOSED (in maintenance mode), or closing. It stays closed; nothing here reopens it."
@@ -282,6 +299,8 @@ on_exit ()
             # The sudoers rule must not outlive this run. A re-run prepares again.
             if remote finish > /dev/null; then
                 log "Removed the sudoers rule on $FROM." > /dev/null
+            elif has_step retiring; then
+                warn "Could not reach the helper on $FROM; retire may already have removed it. Check that /etc/sudoers.d/adam-migrate is gone there."
             else
                 warn "Could not remove the sudoers rule on $FROM. Run there: sudo ${VARS[helper]:-$DEFAULT_HELPER} finish $DOMAIN"
             fi
@@ -603,20 +622,41 @@ check_keyring ()
 
 run_checks ()
 {
-    local out status missing present total
+    local out
     out=$(adam "$DOMAIN" schema:status 2>&1) || { echo "$out" >&2; error_exit "schema:status failed here."; }
     grep -qF "Schema is up to date" <<< "$out" || { echo "$out" >&2; error_exit "schema:status does not report the schema up to date."; }
 
-    status=$(adam "$DOMAIN" docrep:storage-status --verify --json) || error_exit "docrep:storage-status failed here."
-    missing=$(jq -r '.verification.missing | length' <<< "$status") || error_exit "docrep:storage-status gave output that is not understood."
+    verify_documents "The school stays closed on both servers."
+    log "Checks passed: schema up to date, all documents present."
+}
+
+# verify_documents <what-state-to-report>: every document the database lists is present here.
+# Prints the first 20 missing ones and stops otherwise.
+verify_documents ()
+{
+    local status missing present total
+    status=$(adam "$DOMAIN" docrep:storage-status --verify --json) || error_exit "docrep:storage-status failed here. $1"
+    missing=$(jq -r '.verification.missing | length' <<< "$status") || error_exit "docrep:storage-status gave output that is not understood. $1"
     present=$(jq -r '.verification.present' <<< "$status")
     total=$(jq -r '[.documents[]] | add // 0' <<< "$status")
     if [ "$missing" != "0" ]; then
-        jq -r '.verification.missing[:20][]' <<< "$status" >&2 || true
-        error_exit "$missing documents are missing here (the first are listed above)."
+        echo "Missing here (the first 20):" >&2
+        jq -c '.verification.missing[:20][]' <<< "$status" >&2 || true
+        error_exit "$missing documents are missing here. $1"
     fi
-    [ "$present" = "$total" ] || error_exit "$present documents found here, but the database lists $total."
-    log "Checks passed: schema up to date, all $total documents present."
+    [ "$present" = "$total" ] || error_exit "$present documents found here, but the database lists $total. $1"
+    log "All $total documents are present here."
+}
+
+# precheck_documents: the same check after the warm copy, while the source is still open, so a
+# document missing on the source too (a stale row) stops the move before any downtime. A failure
+# forgets the warm copy, so a re-run copies what changed and checks again.
+precheck_documents ()
+{
+    if ! ( verify_documents "$DOMAIN is still OPEN on $FROM; nothing was closed there. Check whether these files exist on $FROM, then run the same command again." ); then
+        forget_step warm_copy
+        exit 1
+    fi
 }
 
 ask_dns ()
@@ -684,8 +724,12 @@ retire_source ()
     me=$(hostname -f 2> /dev/null || hostname)
     me="${me%.}"
     [[ "$me" =~ ^[A-Za-z0-9._-]+$ ]] || me="new-server"
+    # Marked first: retire may move the configuration away and then fail, or succeed with its
+    # answer lost. Either way the source can no longer be closed again; a re-run calls retire
+    # again (it is safe to repeat) and carries on.
+    [ -n "${VARS[retired_on]:-}" ] || save_var retired_on "$(date +%F)"
+    mark retiring
     remote retire "$me" > /dev/null || error_exit "retire failed on $FROM (its message is above)."
-    save_var retired_on "$(date +%F)"
     # retire removed the sudoers rule and the helper.
     FINISH_NEEDED=0
 }
@@ -755,6 +799,11 @@ abort_move ()
 
 mysql_tmp_init
 trap on_exit EXIT
+# A signal must reach on_exit as a failure: killed by SIGHUP or SIGTERM, bash runs the EXIT trap
+# with status 0, which would skip finish and the state report.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ "$ABORT" -eq 1 ]; then
     abort_move
@@ -786,11 +835,13 @@ if ! has_step open; then
     mark dest_close
 fi
 step apache write_site
-if ! has_step retire; then
+if ! has_step retire && ! has_step retiring; then
     if has_step close; then
         forget_step final_copy
         forget_step keyring_check
         forget_step checks
+    else
+        precheck_documents
     fi
     close_source
     mark close

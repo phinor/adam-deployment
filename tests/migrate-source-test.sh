@@ -223,6 +223,13 @@ echo "crontab $*" >> "$FAKE_LOG"
 if [ "$1 $2" = "-u www-data" ] && [ "$3" = "-l" ]; then cat "$FAKE_CRON"; exit 0; fi
 if [ "$3" = "-" ]; then cat > "$FAKE_CRON_OUT"; exit 0; fi
 FAKE
+# sudo: logs, drops "-u <user>" and runs the rest as this user.
+cat > "$WORK/bin/sudo" <<'FAKE'
+#!/bin/bash
+echo "sudo $*" >> "$FAKE_LOG"
+[ "$1" = "-u" ] && shift 2
+exec "$@"
+FAKE
 for c in a2dissite apache2ctl service; do
     printf '#!/bin/bash\necho "%s $*" >> "$FAKE_LOG"\n' "$c" > "$WORK/bin/$c"
 done
@@ -256,6 +263,15 @@ check "link gone from live" [ ! -L "$BASE/live/config.$DOMAIN.ini" ]
 check "retired folder has the configs folder's group-readable setgid mode" [ "$(stat -c %a "$BASE/configs/retired/$TODAY")" = "2750" ]
 check "retire removes the sudoers file" [ ! -e "$SUDOERS" ]
 check "retire removes the helper copy" [ ! -e "$BASE/helper" ]
+check "retire runs sync-configs.sh as the owner of configs" contains "$BASE/fake.log" "sudo -u $(id -un) $WORK/tool/sync-configs.sh $BASE/configs"
+
+# --- a second retire of a retired school succeeds (a lost answer, or a half-failed first run) ---
+: > "$BASE/fake.log"
+PATH="$WORK/bin:$PATH" FAKE_CRON="$BASE/cron.out" FAKE_CRON_OUT="$BASE/cron.again" \
+    ADAM_SUDOERS_FILE="$SUDOERS" run retire "$DOMAIN" "school13"
+check "a second retire exits 0" [ $? -eq 0 ]
+check "a second retire leaves the retired configuration" [ -f "$BASE/configs/retired/$TODAY/config.$DOMAIN.ini" ]
+check "a second retire does not comment a line twice" [ "$(grep -c "# moved to school13 $TODAY: # moved" "$BASE/cron.again")" -eq 0 ]
 
 # --- retire collects an ordinary live file first ---
 new_case
@@ -292,6 +308,14 @@ new_case
 rm "$BASE/configs/keyring.$DOMAIN.ini"
 ADAM_KEYRING_GROUP=nosuchgroup run keyring "$DOMAIN"
 check "keyring exits 1 when the group is wrong" [ $? -eq 1 ]
+# --- keyring refuses a configs folder owned by root ---
+new_case
+rm "$BASE/configs/keyring.$DOMAIN.ini"
+MIGRATE_ROOT_UID=$(id -u) run keyring "$DOMAIN"
+check "keyring exits 1 when configs belongs to root" [ $? -eq 1 ]
+check "keyring names the root-owned folder" contains "$BASE/err" "belongs to root"
+check "keyring runs no ADAM command then" lacks_line "$BASE/fake.log" "secrets:generate --config=$DOMAIN"
+
 # --- prepare ---
 new_case
 mkdir -p "$WORK/bin"

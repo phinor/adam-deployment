@@ -182,6 +182,11 @@ keyring ()
     # $CONFIGS_DIR belongs to the deploy user, so www-data cannot create the keyring there.
     local owner mode group
     owner=$(stat -c %U "$CONFIGS_DIR") || error_exit "Cannot read $CONFIGS_DIR."
+    # A root-owned folder would have root run PHP from the deploy user's release, through a
+    # passwordless sudoers entry. MIGRATE_ROOT_UID is a test seam.
+    if [ "$(stat -c %u "$CONFIGS_DIR")" = "${MIGRATE_ROOT_UID:-0}" ]; then
+        error_exit "$CONFIGS_DIR belongs to root. It must belong to the deploy user (chown it to the user who runs deploy.sh)."
+    fi
     local cmd="${ADAM_CMD:-sudo -u $owner php $LIVE_DIR/adam}"
 
     if [ ! -f "$KEYRING" ]; then
@@ -272,10 +277,15 @@ prepare ()
     out "helper=$HELPER_DIR/migrate-source.sh"
 }
 
+# run_sync: links the configurations into live, as the owner of $CONFIGS_DIR. Run as root it
+# could create configs/replaced/ owned by root, which the deploy user's next deployment cannot
+# write to.
 run_sync ()
 {
+    local owner
+    owner=$(stat -c %U "$CONFIGS_DIR") || error_exit "Cannot read $CONFIGS_DIR."
     mkdir -p "$(dirname "$DEPLOY_MUTEX")"
-    ( flock 9 || exit 1; "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" ) 9> "$DEPLOY_MUTEX" || \
+    ( flock 9 || exit 1; sudo -u "$owner" "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" ) 9> "$DEPLOY_MUTEX" || \
         error_exit "sync-configs.sh failed."
 }
 
