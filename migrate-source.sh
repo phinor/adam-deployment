@@ -26,6 +26,15 @@ PROTOCOL=1
 SUDOERS_FILE="${ADAM_SUDOERS_FILE:-/etc/sudoers.d/adam-migrate}"
 APACHE_DIR="${MIGRATE_APACHE_DIR:-/etc/apache2/sites-available}"
 APACHE_ENABLED_DIR="${MIGRATE_APACHE_ENABLED_DIR:-$APACHE_DIR/../sites-enabled}"
+# prepare installs a root-owned copy of this script here, because the sudoers rule must not name
+# a file the deploy user can edit.
+HELPER_DIR="${ADAM_MIGRATE_HELPER_DIR:-/usr/local/lib/adam-migrate}"
+KEYRING_GROUP="${ADAM_KEYRING_GROUP:-www-data}"
+# The copy has no deploy.sh beside it; its "checkout" file names the folder it was copied from.
+CHECKOUT_DIR="$SCRIPT_DIR"
+if [ -f "$SCRIPT_DIR/checkout" ]; then
+    CHECKOUT_DIR=$(cat "$SCRIPT_DIR/checkout")
+fi
 
 # File descriptor 3 is the real standard output; everything else, including log, goes to stderr.
 exec 3>&1 1>&2
@@ -97,6 +106,11 @@ inspect ()
 {
     [ -f "$CONFIG" ] || error_exit "No configuration for $DOMAIN: $CONFIG does not exist."
 
+    local live_config="$LIVE_DIR/config.$DOMAIN.ini"
+    if [ ! -L "$live_config" ] || [ "$(readlink -f "$live_config")" != "$(readlink -f "$CONFIG")" ]; then
+        error_exit "$live_config is not a link to $CONFIG. Run sync-configs.sh $CONFIGS_DIR $LIVE_DIR $LIVE_DIR first, and check which copy is current."
+    fi
+
     local db_host db_name status store root disk disks storage_keys school_folder aliases
     local release locks_carried mirrored db_local keyring_path="" docs_root
 
@@ -123,7 +137,7 @@ inspect ()
     release=$(tr -d '[:space:]' < "$APP_BASE_DIR/current.txt" 2> /dev/null) || release=""
 
     locks_carried=no
-    grep -q carry_maintenance_locks "$SCRIPT_DIR/deploy.sh" 2> /dev/null && locks_carried=yes
+    grep -q carry_maintenance_locks "$CHECKOUT_DIR/deploy.sh" 2> /dev/null && locks_carried=yes
 
     mirrored=no
     [ -n "$db_name" ] && mirrored_database "$db_name" && mirrored=yes
@@ -165,24 +179,69 @@ inspect ()
 
 keyring ()
 {
+    # $CONFIGS_DIR belongs to the deploy user, so www-data cannot create the keyring there.
+    local owner mode group
+    owner=$(stat -c %U "$CONFIGS_DIR") || error_exit "Cannot read $CONFIGS_DIR."
+    local cmd="${ADAM_CMD:-sudo -u $owner php $LIVE_DIR/adam}"
+
     if [ ! -f "$KEYRING" ]; then
         log "Generating the keyring for $DOMAIN."
-        adam "$DOMAIN" secrets:generate || error_exit "secrets:generate failed for $DOMAIN."
+        ADAM_CMD="$cmd" adam "$DOMAIN" secrets:generate || error_exit "secrets:generate failed for $DOMAIN."
     fi
-    adam "$DOMAIN" secrets:check || error_exit "secrets:check failed for $DOMAIN."
+    ADAM_CMD="$cmd" adam "$DOMAIN" secrets:check || error_exit "secrets:check failed for $DOMAIN."
+
+    [ -f "$KEYRING" ] || error_exit "The keyring $KEYRING does not exist after secrets:check."
+    group=$(stat -c %G "$KEYRING")
+    mode=$(stat -c %a "$KEYRING")
+    if [ "$group" != "$KEYRING_GROUP" ] || [ $((8#$mode & 8#040)) -eq 0 ]; then
+        error_exit "The keyring $KEYRING must be readable by group $KEYRING_GROUP (it is $group, mode $mode)."
+    fi
     out "protocol=$PROTOCOL"
     out "keyring=$KEYRING"
 }
 
+remove_helper ()
+{
+    rm -f "$SUDOERS_FILE"
+    case "$HELPER_DIR" in
+        "" | / | /usr | /usr/local | /usr/local/lib) ;;
+        *) rm -rf "$HELPER_DIR" ;;
+    esac
+}
+
 prepare ()
 {
-    local user="$ARG" rsync_path tmp
+    local user="$ARG" rsync_path tmp parent want_uid stage f
 
     [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || error_exit "Invalid user name: $user"
     rsync_path=$(command -v rsync) || error_exit "rsync is not installed on this server."
 
-    tmp=$(mktemp)
-    printf '%s ALL=(root) NOPASSWD: %s --server --sender *, %s *\n' "$user" "$rsync_path" "$SCRIPT_PATH" > "$tmp"
+    # The rule gives root to whatever it names, so the helper goes where only root can write.
+    parent=$(dirname "$HELPER_DIR")
+    want_uid=0
+    [ "${MOVE_ALLOW_NON_ROOT:-}" = "1" ] && want_uid=$(id -u)
+    if [ "$(stat -c %u "$parent")" != "$want_uid" ] || [ $((8#$(stat -c %a "$parent") & 8#022)) -ne 0 ]; then
+        error_exit "$parent must be owned by root and not writable by group or others."
+    fi
+
+    stage="$HELPER_DIR.new.$$"
+    rm -rf "$stage"
+    install -d -m 0755 "$stage" "$stage/lib"
+    install -m 0755 "$CHECKOUT_DIR/migrate-source.sh" "$CHECKOUT_DIR/sync-configs.sh" "$stage/"
+    for f in "$CHECKOUT_DIR"/lib/*.sh; do
+        install -m 0644 "$f" "$stage/lib/"
+    done
+    [ -f "$CHECKOUT_DIR/deploy.conf" ] && install -m 0644 "$CHECKOUT_DIR/deploy.conf" "$stage/"
+    echo "$CHECKOUT_DIR" > "$stage/checkout"
+    chmod 0644 "$stage/checkout"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -R root:root "$stage"
+    fi
+    rm -rf "$HELPER_DIR"
+    mv "$stage" "$HELPER_DIR"
+
+    tmp=$(mktemp "$SUDOERS_FILE.tmp.XXXXXX")
+    printf '%s ALL=(root) NOPASSWD: %s --server --sender *, %s *\n' "$user" "$rsync_path" "$HELPER_DIR/migrate-source.sh" > "$tmp"
     chmod 0440 "$tmp"
     if ! visudo -cf "$tmp" > /dev/null; then
         rm -f "$tmp"
@@ -192,8 +251,16 @@ prepare ()
         chown root:root "$tmp"
     fi
     mv "$tmp" "$SUDOERS_FILE"
-    log "Installed $SUDOERS_FILE for $user."
+    log "Installed $SUDOERS_FILE for $user and the helper in $HELPER_DIR."
     out "protocol=$PROTOCOL"
+    out "helper=$HELPER_DIR/migrate-source.sh"
+}
+
+run_sync ()
+{
+    mkdir -p "$(dirname "$DEPLOY_MUTEX")"
+    ( flock 9 || exit 1; "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" ) 9> "$DEPLOY_MUTEX" || \
+        error_exit "sync-configs.sh failed."
 }
 
 retire ()
@@ -236,6 +303,10 @@ retire ()
     apache2ctl configtest || error_exit "Apache configuration test failed; Apache was not reloaded."
     service apache2 reload || error_exit "Apache reload failed."
 
+    # Collect first: an ordinary file in live (left by an edit that replaced the link) is copied
+    # into configs, so moving the configs copy away cannot leave a live copy to be copied back.
+    run_sync
+
     # Configuration and keyring: a folder the deploy user can still work in, never root-only.
     for current in "$CONFIGS_DIR/retired" "$dir"; do
         if [ ! -d "$current" ]; then
@@ -249,11 +320,14 @@ retire ()
     done
     log "Moved the configuration and keyring of $DOMAIN to $dir."
 
-    mkdir -p "$(dirname "$DEPLOY_MUTEX")"
-    ( flock 9 || exit 1; "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" ) 9> "$DEPLOY_MUTEX" || \
-        error_exit "sync-configs.sh failed."
+    run_sync
+    for name in "$CONFIGS_DIR/config.$DOMAIN.ini" "$LIVE_DIR/config.$DOMAIN.ini"; do
+        if [ -e "$name" ] || [ -L "$name" ]; then
+            error_exit "$name still exists after retiring $DOMAIN, so the next deployment here would still serve it."
+        fi
+    done
 
-    rm -f "$SUDOERS_FILE"
+    remove_helper
     log "Retired $DOMAIN. It stays closed here."
     out "protocol=$PROTOCOL"
 }
@@ -272,7 +346,7 @@ case "$SUBCOMMAND" in
         ;;
     retire) retire ;;
     finish)
-        rm -f "$SUDOERS_FILE"
+        remove_helper
         out "protocol=$PROTOCOL"
         ;;
 esac

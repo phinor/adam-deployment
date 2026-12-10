@@ -19,6 +19,7 @@ check ()
     if "$@"; then pass "$description"; else fail "$description"; fi
 }
 
+holds_checkout () { [ "$(cat "$BASE/helper/checkout")" = "$WORK/tool" ]; }
 has_line () { grep -qxF -- "$2" "$1"; }
 lacks_line () { ! grep -qxF -- "$2" "$1"; }
 contains () { grep -qF -- "$2" "$1"; }
@@ -39,7 +40,7 @@ cat > "$WORK/fake-adam" <<'FAKE'
 echo "$*" >> "$FAKE_LOG"
 case "$1" in
     docrep:storage-status) cat "$FAKE_STATUS" ;;
-    secrets:generate) [ -n "${FAKE_FAIL_GENERATE:-}" ] && exit 1; touch "$FAKE_KEYRING_FILE" ;;
+    secrets:generate) [ -n "${FAKE_FAIL_GENERATE:-}" ] && exit 1; touch "$FAKE_KEYRING_FILE"; chmod "${FAKE_KEYRING_MODE:-640}" "$FAKE_KEYRING_FILE" ;;
     secrets:check) [ -n "${FAKE_FAIL_CHECK:-}" ] && exit 1 ;;
 esac
 exit 0
@@ -64,6 +65,10 @@ settings [ dir_temp ] = "/var/webdata/temp/school/"
 settings [ cron_backup_location ] = "/var/webdata/adam/school/backup/"
 INI
     echo "keyring" > "$BASE/configs/keyring.$DOMAIN.ini"
+    chmod 640 "$BASE/configs/keyring.$DOMAIN.ini"
+    mkdir -p "$BASE/live"
+    ln -s "$BASE/configs/config.$DOMAIN.ini" "$BASE/live/config.$DOMAIN.ini"
+    ln -s "$BASE/configs/keyring.$DOMAIN.ini" "$BASE/live/keyring.$DOMAIN.ini"
     echo " 2026.12.1 " > "$BASE/current.txt"
     cat > "$BASE/sites-available/$DOMAIN.conf" <<SITE
 <VirtualHost *:80>
@@ -79,6 +84,9 @@ SITE
 run ()
 {
     MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" \
+        ADAM_SUDOERS_FILE="${ADAM_SUDOERS_FILE:-$BASE/sudoers-file}" \
+        ADAM_MIGRATE_HELPER_DIR="${ADAM_MIGRATE_HELPER_DIR:-$BASE/helper}" \
+        ADAM_KEYRING_GROUP="${ADAM_KEYRING_GROUP:-$(id -gn)}" \
         MIGRATE_APACHE_DIR="$BASE/sites-available" FAKE_LOG="$BASE/fake.log" \
         FAKE_STATUS="$BASE/status.json" FAKE_KEYRING_FILE="$BASE/configs/keyring.$DOMAIN.ini" \
         "$SCRIPT" "$@" > "$BASE/out" 2> "$BASE/err"
@@ -198,9 +206,11 @@ check "reopen disables maintenance" contains "$BASE/fake.log" "maintenance:disab
 new_case
 SUDOERS="$BASE/adam-migrate"
 echo x > "$SUDOERS"
+mkdir -p "$BASE/helper/lib"; echo x > "$BASE/helper/lib/a.sh"
 ADAM_SUDOERS_FILE="$SUDOERS" run finish "$DOMAIN"
 check "finish exits 0" [ $? -eq 0 ]
 check "finish removes the sudoers file" [ ! -e "$SUDOERS" ]
+check "finish removes the helper copy" [ ! -e "$BASE/helper" ]
 ADAM_SUDOERS_FILE="$SUDOERS" run finish "$DOMAIN"
 check "finish is fine when the file is absent" [ $? -eq 0 ]
 
@@ -224,11 +234,9 @@ MAILTO=""
 * * * * * php /var/www/adam/live/cron.php --config=$DOMAIN
 CRON
 touch "$BASE/sites-enabled/$DOMAIN.conf"
-mkdir -p "$BASE/live"
-ln -s "$BASE/configs/config.$DOMAIN.ini" "$BASE/live/config.$DOMAIN.ini"
-ln -s "$BASE/configs/keyring.$DOMAIN.ini" "$BASE/live/keyring.$DOMAIN.ini"
 SUDOERS="$BASE/adam-migrate"
 echo x > "$SUDOERS"
+mkdir -p "$BASE/helper"
 PATH="$WORK/bin:$PATH" FAKE_CRON="$BASE/cron" FAKE_CRON_OUT="$BASE/cron.out" \
     ADAM_SUDOERS_FILE="$SUDOERS" run retire "$DOMAIN" "school13"
 check "retire exits 0" [ $? -eq 0 ]
@@ -247,6 +255,76 @@ check "configuration gone from configs" [ ! -e "$BASE/configs/config.$DOMAIN.ini
 check "link gone from live" [ ! -L "$BASE/live/config.$DOMAIN.ini" ]
 check "retired folder has the configs folder's group-readable setgid mode" [ "$(stat -c %a "$BASE/configs/retired/$TODAY")" = "2750" ]
 check "retire removes the sudoers file" [ ! -e "$SUDOERS" ]
+check "retire removes the helper copy" [ ! -e "$BASE/helper" ]
+
+# --- retire collects an ordinary live file first ---
+new_case
+rm "$BASE/live/config.$DOMAIN.ini"
+sed 's/school_db/edited_db/' "$BASE/configs/config.$DOMAIN.ini" > "$BASE/live/config.$DOMAIN.ini"
+PATH="$WORK/bin:$PATH" FAKE_CRON="$BASE/cron" FAKE_CRON_OUT="$BASE/cron.out" run retire "$DOMAIN" "school13"
+check "retire with an ordinary live file exits 0" [ $? -eq 0 ]
+check "the live file's content is what is retired" contains "$BASE/configs/retired/$TODAY/config.$DOMAIN.ini" "edited_db"
+check "no configuration left in configs" [ ! -e "$BASE/configs/config.$DOMAIN.ini" ]
+check "no configuration left in live" [ ! -e "$BASE/live/config.$DOMAIN.ini" ] && [ ! -L "$BASE/live/config.$DOMAIN.ini" ]
+
+# --- retire fails when the configuration survives ---
+new_case
+mv "$WORK/tool/sync-configs.sh" "$WORK/tool/sync-configs.real"
+printf '#!/bin/bash\nexit 0\n' > "$WORK/tool/sync-configs.sh"; chmod +x "$WORK/tool/sync-configs.sh"
+PATH="$WORK/bin:$PATH" FAKE_CRON="$BASE/cron" FAKE_CRON_OUT="$BASE/cron.out" run retire "$DOMAIN" "school13"
+check "retire exits 1 when live still has the configuration" [ $? -eq 1 ]
+mv "$WORK/tool/sync-configs.real" "$WORK/tool/sync-configs.sh"
+
+# --- inspect refuses an ordinary file in live ---
+new_case
+rm "$BASE/live/config.$DOMAIN.ini"
+cp "$BASE/configs/config.$DOMAIN.ini" "$BASE/live/config.$DOMAIN.ini"
+run inspect "$DOMAIN"
+check "inspect exits 1 when live holds a copy, not a link" [ $? -eq 1 ]
+check "inspect prints no key=value line then" [ ! -s "$BASE/out" ]
+
+# --- keyring group and mode ---
+new_case
+rm "$BASE/configs/keyring.$DOMAIN.ini"
+FAKE_KEYRING_MODE=600 run keyring "$DOMAIN"
+check "keyring exits 1 when the file is not group-readable" [ $? -eq 1 ]
+new_case
+rm "$BASE/configs/keyring.$DOMAIN.ini"
+ADAM_KEYRING_GROUP=nosuchgroup run keyring "$DOMAIN"
+check "keyring exits 1 when the group is wrong" [ $? -eq 1 ]
+# --- prepare ---
+new_case
+mkdir -p "$WORK/bin"
+printf '#!/bin/bash\necho "visudo $*" >> "$FAKE_LOG"; cp "$2" "$FAKE_SUDOERS_SEEN"\n' > "$WORK/bin/visudo"
+chmod +x "$WORK/bin/visudo"
+echo "DEPLOY=1" > "$WORK/tool/deploy.conf"
+PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+check "prepare exits 0" [ $? -eq 0 ]
+check "prepare prints protocol first" first_line_is "$BASE/out" "protocol=1"
+check "prepare prints the helper path" has_line "$BASE/out" "helper=$BASE/helper/migrate-source.sh"
+check "prepare ran visudo -cf" contains "$BASE/fake.log" "visudo -cf"
+check "rule names the copy, not the checkout" contains "$BASE/sudoers-file" "$BASE/helper/migrate-source.sh *"
+check "rule grants rsync sender" contains "$BASE/sudoers-file" "deployer ALL=(root) NOPASSWD: "
+check "rule does not name the checkout" [ "$(grep -cF "$WORK/tool" "$BASE/sudoers-file")" -eq 0 ]
+check "sudoers mode 0440" [ "$(stat -c %a "$BASE/sudoers-file")" = "440" ]
+check "copy has the script" [ -x "$BASE/helper/migrate-source.sh" ]
+check "copy has the libraries" [ -f "$BASE/helper/lib/common.sh" ]
+check "copy has sync-configs.sh" [ -x "$BASE/helper/sync-configs.sh" ]
+check "copy has deploy.conf" [ -f "$BASE/helper/deploy.conf" ]
+check "copy remembers the checkout" holds_checkout
+rm -f "$WORK/tool/deploy.conf"
+ls "$BASE" | grep -q 'sudoers-file.tmp' && fail "prepare left a temporary sudoers file"
+
+# --- the copy checks the real checkout's deploy.sh ---
+MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" MIGRATE_APACHE_DIR="$BASE/sites-available" \
+    FAKE_LOG="$BASE/fake.log" FAKE_STATUS="$BASE/status.json" "$BASE/helper/migrate-source.sh" inspect "$DOMAIN" > "$BASE/out2" 2> /dev/null
+check "the copy reports locks_carried from the checkout" has_line "$BASE/out2" "locks_carried=yes"
+
+new_case
+chmod 777 "$BASE"
+PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+check "prepare refuses a helper folder under a writable parent" [ $? -eq 1 ]
+chmod 700 "$BASE"
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."
