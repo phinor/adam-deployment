@@ -50,6 +50,7 @@ check "text without the pattern fails" bash -c "source '$ROOT/lib/mysql.sh'; ! m
 DIRFILE="$WORK/dir"
 ( source "$ROOT/lib/common.sh"; source "$ROOT/lib/mysql.sh"
   trap mysql_tmp_cleanup EXIT
+  mysql_tmp_init
   mysql_options a h u p > /dev/null 2>&1
   echo "$MYSQL_TMP" > "$DIRFILE" )
 check "temp folder is gone after the subshell exits" bash -c "[ -n \"\$(cat '$DIRFILE')\" ] && [ ! -e \"\$(cat '$DIRFILE')\" ]"
@@ -74,6 +75,48 @@ check "mysql_grant_address uses the typed address when the default is refused" b
     source '$ROOT/lib/common.sh'; source '$ROOT/lib/mysql.sh'
     hostname() { echo '10.1.2.3 10.9.9.9'; }
     [ \"\$(echo '' | MYSQL_INPUT=/dev/stdin mysql_grant_address '$FILE' 2> /dev/null)\" = '10.1.2.3' ]"
+
+# --- 6. mysql_options refuses without a temporary folder from the main shell ---
+BEFORE=$(ls -d /tmp/tmp.* 2> /dev/null | wc -l)
+check "mysql_options fails when MYSQL_TMP is unset" bash -c "
+    source '$ROOT/lib/common.sh'; source '$ROOT/lib/mysql.sh'
+    ! out=\$(mysql_options a h u p 2> /dev/null); [ -z \"\$out\" ]"
+check "mysql_options created no folder" [ "$(ls -d /tmp/tmp.* 2> /dev/null | wc -l)" = "$BEFORE" ]
+
+# --- 7. table_counts never reports success on an empty or failed listing ---
+FAKE="$WORK/fakebin"
+mkdir -p "$FAKE"
+run_counts ()
+{
+    bash -c "
+        export PATH='$FAKE':\$PATH LOG_FILE='$WORK/t.log'
+        source '$ROOT/lib/common.sh'; source '$ROOT/lib/mysql.sh'
+        table_counts '$FILE' db" 2> /dev/null
+}
+printf '#!/bin/bash\nexit 1\n' > "$FAKE/mysql"; chmod +x "$FAKE/mysql"
+run_counts > /dev/null
+check "table_counts fails when the client fails" [ $? -ne 0 ]
+printf '#!/bin/bash\nexit 0\n' > "$FAKE/mysql"
+run_counts > /dev/null
+check "table_counts fails on an empty table list" [ $? -ne 0 ]
+cat > "$FAKE/mysql" <<'FAKEEOF'
+#!/bin/bash
+case "$*" in
+    *information_schema*) printf 'a\nb\n' ;;
+    *'`a`'*) echo 5 ;;
+    *) exit 1 ;;
+esac
+FAKEEOF
+run_counts > /dev/null
+check "table_counts fails when one COUNT fails" [ $? -ne 0 ]
+cat > "$FAKE/mysql" <<'FAKEEOF'
+#!/bin/bash
+case "$*" in
+    *information_schema*) printf 'b\na\n' ;;
+    *) echo 7 ;;
+esac
+FAKEEOF
+check "table_counts succeeds and sorts when all work" [ "$(run_counts)" = "$(printf 'a 7\nb 7')" ]
 
 if [ "$FAILURES" -gt 0 ]; then echo "$FAILURES test(s) failed."; exit 1; fi
 echo "All tests passed."

@@ -7,8 +7,8 @@
 # option files in a private temporary folder. The calling script removes that folder from its
 # own EXIT trap:
 #     trap mysql_tmp_cleanup EXIT
-# Call mysql_tmp_init in the main shell before using mysql_options inside $(...), otherwise the
-# folder is created in a subshell and the caller cannot remove it.
+# Call mysql_tmp_init in the main shell before mysql_options; mysql_options refuses to run
+# without that folder, because one made inside $(...) could never be removed.
 #
 # MYSQL_INPUT names the stream the prompts read (default: standard input); tests override it.
 
@@ -52,7 +52,10 @@ mysql_options ()
 {
     local name="$1" host="$2" user="$3" password="$4" database="${5:-}" file escaped
 
-    [ -n "$MYSQL_TMP" ] && [ -d "$MYSQL_TMP" ] || mysql_tmp_init
+    if [ -z "$MYSQL_TMP" ] || [ ! -d "$MYSQL_TMP" ]; then
+        echo "mysql_options: call mysql_tmp_init in the main shell first (and trap mysql_tmp_cleanup EXIT)." >&2
+        return 1
+    fi
     mysql_detect_ssl
     file="$MYSQL_TMP/$name.cnf"
     escaped=${password//\\/\\\\}
@@ -149,17 +152,25 @@ mysql_connection_encrypted ()
 # base_tables <options-file> <db>: base table names, one per line, sorted.
 base_tables ()
 {
-    mysql --defaults-extra-file="$1" --batch --skip-column-names -e \
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$2' AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME" \
-        | LC_ALL=C sort
+    local out
+    out=$(mysql --defaults-extra-file="$1" --batch --skip-column-names -e \
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$2' AND TABLE_TYPE = 'BASE TABLE'") || return 1
+    [ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C sort
 }
 
 # table_counts <options-file> <db>: "<table> <COUNT(*)>" lines, sorted.
 table_counts ()
 {
-    local table count
-    while read -r table; do
-        count=$(mysql --defaults-extra-file="$1" --batch --skip-column-names -e "SELECT COUNT(*) FROM \`$2\`.\`$table\`") || return 1
-        echo "$table $count"
-    done < <(base_tables "$1" "$2") | LC_ALL=C sort
+    local tables table count
+
+    tables=$(base_tables "$1" "$2") || return 1
+    [ -n "$tables" ] || return 1
+    {
+        while read -r table; do
+            count=$(mysql --defaults-extra-file="$1" --batch --skip-column-names -e "SELECT COUNT(*) FROM \`$2\`.\`$table\`") || return 1
+            echo "$table $count"
+        done <<< "$tables"
+    } | LC_ALL=C sort
+    # The pipeline's status is sort's; the loop's failure is the first element.
+    return "${PIPESTATUS[0]}"
 }
