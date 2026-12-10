@@ -298,12 +298,15 @@ mkdir -p "$WORK/bin"
 printf '#!/bin/bash\necho "visudo $*" >> "$FAKE_LOG"; cp "$2" "$FAKE_SUDOERS_SEEN"\n' > "$WORK/bin/visudo"
 chmod +x "$WORK/bin/visudo"
 echo "DEPLOY=1" > "$WORK/tool/deploy.conf"
-PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+ADAM_MIGRATE_TRUSTED_ROOT="$BASE" PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
 check "prepare exits 0" [ $? -eq 0 ]
 check "prepare prints protocol first" first_line_is "$BASE/out" "protocol=1"
 check "prepare prints the helper path" has_line "$BASE/out" "helper=$BASE/helper/migrate-source.sh"
 check "prepare ran visudo -cf" contains "$BASE/fake.log" "visudo -cf"
-check "rule names the copy, not the checkout" contains "$BASE/sudoers-file" "$BASE/helper/migrate-source.sh *"
+check "rule names the copy, not the checkout" contains "$BASE/sudoers-file" "$BASE/helper/migrate-source.sh inspect *"
+check "rule lists every subcommand but prepare" [ "$(grep -o "migrate-source.sh [a-z]* \*" "$BASE/sudoers-file" | wc -l)" -eq 6 ]
+check "rule has no prepare entry" [ "$(grep -c "prepare" "$BASE/sudoers-file")" -eq 0 ]
+check "rule has no bare wildcard entry" [ "$(grep -c "migrate-source.sh \*" "$BASE/sudoers-file")" -eq 0 ]
 check "rule grants rsync sender" contains "$BASE/sudoers-file" "deployer ALL=(root) NOPASSWD: "
 check "rule does not name the checkout" [ "$(grep -cF "$WORK/tool" "$BASE/sudoers-file")" -eq 0 ]
 check "sudoers mode 0440" [ "$(stat -c %a "$BASE/sudoers-file")" = "440" ]
@@ -316,15 +319,30 @@ rm -f "$WORK/tool/deploy.conf"
 ls "$BASE" | grep -q 'sudoers-file.tmp' && fail "prepare left a temporary sudoers file"
 
 # --- the copy checks the real checkout's deploy.sh ---
+# The installed copy refuses to run prepare, and stays as it was.
+before=$(cksum "$BASE/helper/migrate-source.sh")
+MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_MIGRATE_HELPER_DIR="$BASE/helper" ADAM_SUDOERS_FILE="$BASE/sudoers-file" \
+    ADAM_MIGRATE_TRUSTED_ROOT="$BASE" PATH="$WORK/bin:$PATH" FAKE_LOG="$BASE/fake.log" FAKE_SUDOERS_SEEN="$BASE/seen" \
+    "$BASE/helper/migrate-source.sh" prepare "$DOMAIN" deployer > /dev/null 2>&1
+check "prepare run from the installed copy exits 1" [ $? -eq 1 ]
+check "the helper is unchanged after that" [ "$(cksum "$BASE/helper/migrate-source.sh")" = "$before" ]
+
 MOVE_ALLOW_NON_ROOT=1 APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" MIGRATE_APACHE_DIR="$BASE/sites-available" \
     FAKE_LOG="$BASE/fake.log" FAKE_STATUS="$BASE/status.json" "$BASE/helper/migrate-source.sh" inspect "$DOMAIN" > "$BASE/out2" 2> /dev/null
 check "the copy reports locks_carried from the checkout" has_line "$BASE/out2" "locks_carried=yes"
 
 new_case
 chmod 777 "$BASE"
-PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+ADAM_MIGRATE_TRUSTED_ROOT="$BASE" PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
 check "prepare refuses a helper folder under a writable parent" [ $? -eq 1 ]
 chmod 700 "$BASE"
+
+new_case
+mkdir -p "$BASE/a/b"
+chmod 775 "$BASE/a"
+ADAM_MIGRATE_HELPER_DIR="$BASE/a/b/helper" ADAM_MIGRATE_TRUSTED_ROOT="$BASE" PATH="$WORK/bin:$PATH" FAKE_SUDOERS_SEEN="$BASE/seen" run prepare "$DOMAIN" deployer
+check "prepare refuses a group-writable ancestor of the helper folder" [ $? -eq 1 ]
+check "nothing was installed there" [ ! -e "$BASE/a/b/helper" ]
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."

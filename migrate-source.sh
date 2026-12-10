@@ -211,18 +211,29 @@ remove_helper ()
 
 prepare ()
 {
-    local user="$ARG" rsync_path tmp parent want_uid stage f
+    local user="$ARG" rsync_path tmp parent want_uid stage f trusted rule sub
 
     [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || error_exit "Invalid user name: $user"
     rsync_path=$(command -v rsync) || error_exit "rsync is not installed on this server."
 
-    # The rule gives root to whatever it names, so the helper goes where only root can write.
-    parent=$(dirname "$HELPER_DIR")
+    # The installed copy must never install a new copy: its sources are in the deploy user's checkout.
+    if [ -f "$SCRIPT_DIR/checkout" ] || [ "$SCRIPT_DIR" = "$(readlink -f "$HELPER_DIR" 2> /dev/null)" ]; then
+        error_exit "prepare cannot run from the installed copy. Run it from the checkout."
+    fi
+
+    # The rule gives root to whatever it names, so every folder above the helper must be owned
+    # by root and closed to group and others.
     want_uid=0
     [ "${MOVE_ALLOW_NON_ROOT:-}" = "1" ] && want_uid=$(id -u)
-    if [ "$(stat -c %u "$parent")" != "$want_uid" ] || [ $((8#$(stat -c %a "$parent") & 8#022)) -ne 0 ]; then
-        error_exit "$parent must be owned by root and not writable by group or others."
-    fi
+    trusted=$(readlink -f "${ADAM_MIGRATE_TRUSTED_ROOT:-/}")
+    parent=$(dirname "$(readlink -f "$HELPER_DIR")")
+    while true; do
+        if [ "$(stat -c %u "$parent")" != "$want_uid" ] || [ $((8#$(stat -c %a "$parent") & 8#022)) -ne 0 ]; then
+            error_exit "$parent must be owned by root and not writable by group or others."
+        fi
+        { [ "$parent" = "$trusted" ] || [ "$parent" = "/" ]; } && break
+        parent=$(dirname "$parent")
+    done
 
     stage="$HELPER_DIR.new.$$"
     rm -rf "$stage"
@@ -241,7 +252,12 @@ prepare ()
     mv "$stage" "$HELPER_DIR"
 
     tmp=$(mktemp "$SUDOERS_FILE.tmp.XXXXXX")
-    printf '%s ALL=(root) NOPASSWD: %s --server --sender *, %s *\n' "$user" "$rsync_path" "$HELPER_DIR/migrate-source.sh" > "$tmp"
+    # Never prepare, and never a bare *: prepare installs files from the deploy user's checkout.
+    rule="$rsync_path --server --sender *"
+    for sub in inspect keyring close reopen retire finish; do
+        rule="$rule, $HELPER_DIR/migrate-source.sh $sub *"
+    done
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$user" "$rule" > "$tmp"
     chmod 0440 "$tmp"
     if ! visudo -cf "$tmp" > /dev/null; then
         rm -f "$tmp"
