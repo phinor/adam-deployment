@@ -30,6 +30,9 @@ Usage: sudo $0 <domain> <mysql-server> [--name <db-and-user-name>] [--restart]
   --name          database and user name on the target (default: the current database name
                   and user name)
   --restart       forget the steps already done and start over
+
+Run it inside tmux or screen: the copy can take a long time, and a dropped SSH session stops the
+move part-way (the school then stays closed until the same command is run again).
 USAGE
 }
 
@@ -78,7 +81,8 @@ fi
 
 load_deploy_conf
 CONFIG="$CONFIGS_DIR/config.$DOMAIN.ini"
-MIGRATIONS_DIR="$APP_BASE_DIR/migrations"
+# Root-owned (migrate_dir): the new password and the old configuration are kept here.
+MIGRATIONS_DIR=$(migrate_dir) || error_exit "Cannot use the folder for this move's records."
 PASSWORD_FILE="$MIGRATIONS_DIR/$DOMAIN.$SCRIPT_NAME.password"
 SOURCE_FILE="$MIGRATIONS_DIR/$DOMAIN.$SCRIPT_NAME.source"
 
@@ -87,6 +91,9 @@ CLOSE_STARTED=0
 on_exit ()
 {
     local rc=$?
+    # A second signal must not cut the clean-up and the message short.
+    trap '' HUP INT TERM
+    trap - EXIT
     mysql_tmp_cleanup
     if [ "$rc" -ne 0 ] && [ "$CLOSE_STARTED" -eq 1 ]; then
         {
@@ -96,8 +103,13 @@ on_exit ()
             echo "Use --restart only to start over from the beginning."
         } >&2
     fi
+    exit "$rc"
 }
 trap on_exit EXIT
+# A signal must reach on_exit as a failure, so the message about the closed school is printed.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [ -f "$CONFIG" ] || error_exit "No configuration for $DOMAIN: $CONFIG does not exist."
 
@@ -216,6 +228,8 @@ close_school ()
         : > "$STATE_FILE"
     fi
     school_close "$DOMAIN" "Moving the database to $TARGET"
+    # Requests that passed the maintenance check before the lock was written may still write.
+    wait_for_requests_to_drain "$SRC_OPTIONS" "$DOMAIN"
 }
 
 copy_data ()
@@ -227,7 +241,7 @@ copy_data ()
     [ -n "$tables" ] || error_exit "The source database $SRC_NAME has no tables."
     mapfile -t table_list <<< "$tables"
 
-    dump_options=(--single-transaction --skip-triggers --no-tablespaces --hex-blob)
+    dump_options=(--single-transaction --skip-triggers --no-tablespaces --hex-blob --default-character-set=utf8mb4)
     help=$(mysqldump --help 2> /dev/null || true)
     if [[ "$help" == *--set-gtid-purged* ]]; then
         dump_options+=(--set-gtid-purged=OFF)
@@ -251,29 +265,42 @@ verify_copy ()
     log "Verified: $(echo "$source_counts" | wc -l) tables with equal row counts."
 }
 
+# repoint_config: rewrites the configuration in configs/, which the deploy user controls. Nothing is
+# written there by root except through install_into_configs: the file is read without following
+# a link, edited in the private temporary folder, and installed with its old owner, group and
+# mode. The old copy is kept in the root-owned migrate_dir, never in configs/.
 repoint_config ()
 {
-    local stamp copy staged
+    local stamp copy staged owner group mode
+
+    if [ -L "$CONFIG" ] || [ ! -f "$CONFIG" ]; then
+        error_exit "$CONFIG is not an ordinary file (a link?). It was not rewritten; the school stays closed."
+    fi
+    owner=$(stat -c %U "$CONFIG")
+    group=$(stat -c %G "$CONFIG")
+    mode=$(stat -c %a "$CONFIG")
+
+    staged="$MYSQL_TMP/config.ini"
+    rm -f "$staged"
+    ( umask 077; dd if="$CONFIG" of="$staged" iflag=nofollow status=none ) || \
+        error_exit "Could not read $CONFIG (it must not be a link). The school stays closed."
 
     stamp=$(date +%Y%m%d-%H%M%S)
-    mkdir -p "$CONFIGS_DIR/replaced"
-    chmod 0700 "$CONFIGS_DIR/replaced"
-    copy="$CONFIGS_DIR/replaced/config.$DOMAIN.ini.$stamp"
-    ( umask 077; cp -p "$CONFIG" "$copy" )
+    copy="$MIGRATIONS_DIR/$DOMAIN.config.ini.$stamp"
+    ( umask 077; cp "$staged" "$copy" )
+    chmod 0600 "$copy"
     log "Kept the old configuration as $copy"
 
     # What the clean-up SQL needs later (no password).
     ( umask 077; printf 'db_name=%s\ndb_user=%s\n' "$SRC_NAME" "$SRC_USER" > "$SOURCE_FILE" )
 
-    # Edit a copy and rename it over the configuration, so it is never half written.
-    staged="$CONFIGS_DIR/replaced/new.$DOMAIN.$$"
-    cp -p "$CONFIG" "$staged"
-    ini_set "$staged" database db_host "$TARGET" || { rm -f "$staged"; error_exit "Could not write db_host."; }
-    ini_set "$staged" database db_name "$NEW_NAME" || { rm -f "$staged"; error_exit "Could not write db_name."; }
-    ini_set "$staged" database db_user "$NEW_USER" || { rm -f "$staged"; error_exit "Could not write db_user."; }
-    ini_set "$staged" database db_pass "$NEW_PASSWORD" || { rm -f "$staged"; error_exit "Could not write db_pass."; }
-    mv "$staged" "$CONFIG"
-    rm -f "$PASSWORD_FILE"
+    ini_set "$staged" database db_host "$TARGET" || error_exit "Could not write db_host."
+    ini_set "$staged" database db_name "$NEW_NAME" || error_exit "Could not write db_name."
+    ini_set "$staged" database db_user "$NEW_USER" || error_exit "Could not write db_user."
+    ini_set "$staged" database db_pass "$NEW_PASSWORD" || error_exit "Could not write db_pass."
+    install_into_configs "$staged" "$CONFIG" "$owner" "$group" "$mode" || \
+        error_exit "Could not install the new configuration as $CONFIG. The school stays closed."
+    rm -f "$staged" "$PASSWORD_FILE"
     log "Configuration for $DOMAIN now points at $NEW_NAME on $TARGET."
 }
 

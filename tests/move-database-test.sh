@@ -73,6 +73,7 @@ new_case
 run_script "$DOMAIN" mysql1 --bogus
 check "unknown option exits 2" [ "$STATUS" -eq 2 ]
 check "unknown option prints usage" contains "$OUT" "Usage"
+check "usage advises tmux" contains "$OUT" "tmux"
 
 run_script "$DOMAIN"
 check "missing server exits 2" [ "$STATUS" -eq 2 ]
@@ -136,6 +137,7 @@ while [ $# -gt 0 ]; do [ "$1" = "-e" ] && query="$2"; shift; done
 [ -t 0 ] || cat > /dev/null
 case "$query" in
     *VERSION*) echo "8.0.0" ;;
+    *PROCESSLIST*) echo "drain" >> "$FAKE_LOG_DIR/order.log"; echo "${FAKE_BUSY_REQUESTS:-0}" ;;
     *information_schema*) echo "t1" ;;
     *COUNT*) echo "1" ;;
 esac
@@ -144,7 +146,8 @@ FAKE
 cat > "$WORK/rbin/mysqldump" <<'FAKE'
 #!/bin/bash
 if [ "$1" = "--help" ]; then exit 0; fi
-echo "dump" >> "$FAKE_LOG_DIR/dump.log"
+echo "dump $*" >> "$FAKE_LOG_DIR/dump.log"
+echo "dump" >> "$FAKE_LOG_DIR/order.log"
 [ "${FAKE_DUMP_FAIL:-0}" = "1" ] && exit 1
 exit 0
 FAKE
@@ -167,15 +170,17 @@ rerun_case ()
     mkdir -p "$BASE/migrations"
     : > "$BASE/deploy.mutex"
     printf 'create\nclose\ncopy\n' > "$BASE/migrations/$DOMAIN.move-database.state"
+    chmod 640 "$BASE/configs/config.$DOMAIN.ini"
     export FAKE_LOG_DIR="$BASE"
-    rm -f "$BASE/dump.log" "$BASE/adam.log"
+    rm -f "$BASE/dump.log" "$BASE/adam.log" "$BASE/order.log"
 }
 
 rerun ()
 {
     OUT="$BASE/out.txt"
     APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/rbin/fake-adam-log" MOVE_ALLOW_NON_ROOT=1 \
-        MIGRATE_POLL_SECONDS=1 PATH="$WORK/rbin:$PATH" \
+        MIGRATE_POLL_SECONDS=1 MIGRATE_DRAIN_GRACE_SECONDS=0 MIGRATE_DRAIN_WAIT_SECONDS=1 \
+        PATH="$WORK/rbin:$PATH" \
         bash "$SCRIPT" "$DOMAIN" mysql1 > "$OUT" 2>&1 < /dev/null
     STATUS=$?
 }
@@ -186,6 +191,36 @@ check "re-run completes" [ "$STATUS" -eq 0 ]
 check "re-run closes the school again" contains "$BASE/adam.log" "maintenance:enable"
 check "re-run dumps again despite a recorded copy" [ -f "$BASE/dump.log" ]
 check "re-run opens the school" contains "$BASE/adam.log" "maintenance:disable"
+check "requests are drained before the dump" [ "$(head -n 1 "$BASE/order.log")" = "drain" ] && contains "$BASE/order.log" "dump"
+check "the dump is in utf8mb4" contains "$BASE/dump.log" "--default-character-set=utf8mb4"
+CONF="$BASE/configs/config.$DOMAIN.ini"
+check "the configuration points at the target" contains "$CONF" 'db_host = "mysql1"'
+check "the configuration keeps its mode" [ "$(stat -c %a "$CONF")" = "640" ]
+check "the configuration is a file, not a link" [ -f "$CONF" ] && [ ! -L "$CONF" ]
+check "nothing is created in configs/replaced" [ ! -e "$BASE/configs/replaced" ]
+check "nothing is left behind in configs" [ "$(ls -A "$BASE/configs")" = "config.$DOMAIN.ini" ]
+KEPT=$(ls "$BASE/migrations/" | grep "^$DOMAIN.config.ini." | head -n 1)
+check "the old configuration is kept in the move's own folder" [ -n "$KEPT" ]
+check "the kept copy is 0600" [ -n "$KEPT" ] && [ "$(stat -c %a "$BASE/migrations/$KEPT")" = "600" ]
+check "the kept copy is the old one" [ -n "$KEPT" ] && contains "$BASE/migrations/$KEPT" 'db_host = "localhost"'
+
+# Requests still at work after the close stop the move before the copy.
+rerun_case
+FAKE_BUSY_REQUESTS=2 rerun
+check "busy requests: exits 1" [ "$STATUS" -eq 1 ]
+check "busy requests: nothing is dumped" [ ! -f "$BASE/dump.log" ]
+check "busy requests: names the count" contains "$OUT" "2 connection"
+check "busy requests: the school stays closed" contains "$OUT" "is CLOSED"
+
+# A configuration replaced by a link is never written through.
+rerun_case
+cp "$BASE/configs/config.$DOMAIN.ini" "$BASE/elsewhere.ini"
+ln -sf "$BASE/elsewhere.ini" "$BASE/configs/config.$DOMAIN.ini"
+cp "$BASE/elsewhere.ini" "$BASE/elsewhere.before"
+rerun
+check "a linked configuration: exits 1" [ "$STATUS" -eq 1 ]
+check "a linked configuration: its target is unchanged" cmp -s "$BASE/elsewhere.ini" "$BASE/elsewhere.before"
+check "a linked configuration: says why" contains "$OUT" "not an ordinary file"
 
 rerun_case
 FAKE_DUMP_FAIL=1 rerun
