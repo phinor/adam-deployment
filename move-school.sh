@@ -3,7 +3,8 @@
 # account) on the destination. The school's database must already be on one of ADAM's MySQL
 # servers (move-database.sh does that on the source).
 #
-#   sudo ./move-school.sh <domain> --from <ssh-destination> [--school <folder>] [--abort] [--restart]
+#   sudo ./move-school.sh <domain> --from <ssh-destination> [--school <folder>]
+#                         [--source-checkout <folder>] [--abort] [--restart]
 #
 # SSH to the source runs as you, with your key; the source's half is migrate-source.sh from its
 # own checkout. The documents are copied while the school is open, then again, briefly, once the
@@ -20,6 +21,8 @@ SCRIPT_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/common.sh"
 # shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/maintenance.sh"
+# shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/mysql.sh"
 
 SCRIPT_NAME="move-school"
@@ -29,12 +32,16 @@ DEFAULT_HELPER="/usr/local/lib/adam-migrate/migrate-source.sh"
 usage ()
 {
     cat >&2 <<USAGE
-Usage: sudo $0 <domain> --from <ssh-destination> [--school <folder>] [--abort] [--restart]
+Usage: sudo $0 <domain> --from <ssh-destination> [--school <folder>]
+                    [--source-checkout <folder>] [--abort] [--restart]
 
   <domain>         the school, for example school.adam.co.za
   --from           the source server as ssh knows it (user@host, or an alias in ~/.ssh/config)
   --school         the folder name under /var/webdata/adam here (default: the source's, when it
                    follows the standard layout; otherwise asked for)
+  --source-checkout
+                   the deploy checkout on the source (absolute path), when no crontab there runs
+                   its deploy.sh; the source's half of the move runs from it
   --abort          before the DNS step only: reopen the school on the source and remove what this
                    move created here (copied data stays)
   --restart        forget the steps already done and start over (refused once this server has
@@ -48,13 +55,18 @@ USAGE
 DOMAIN=""
 FROM=""
 SCHOOL_ARG=""
+SOURCE_CHECKOUT=""
 ABORT=0
 RESTART=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --from | --school)
+        --from | --school | --source-checkout)
             [ $# -ge 2 ] || { echo "$1 needs a value." >&2; usage; exit 2; }
-            if [ "$1" = "--from" ]; then FROM="$2"; else SCHOOL_ARG="$2"; fi
+            case "$1" in
+                --from) FROM="$2" ;;
+                --school) SCHOOL_ARG="$2" ;;
+                *) SOURCE_CHECKOUT="${2%/}" ;;
+            esac
             shift 2
             ;;
         --abort) ABORT=1; shift ;;
@@ -87,6 +99,10 @@ if [ -n "$SCHOOL_ARG" ] && ! [[ "$SCHOOL_ARG" =~ ^[A-Za-z0-9]+$ ]]; then
     echo "Invalid --school: use letters and digits only." >&2
     exit 2
 fi
+if [ -n "$SOURCE_CHECKOUT" ] && { ! [[ "$SOURCE_CHECKOUT" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "$SOURCE_CHECKOUT/" == */../* ]]; }; then
+    echo "Invalid --source-checkout: give the absolute path of the deploy checkout on the source." >&2
+    exit 2
+fi
 if [ "$ABORT" -eq 1 ] && [ "$RESTART" -eq 1 ]; then
     echo "--abort and --restart cannot be combined." >&2
     exit 2
@@ -108,10 +124,11 @@ export CONFIGS_GROUP="${CONFIGS_GROUP:-www-data}"
 REMOTE_SSH="${MOVE_REMOTE_CMD:-sudo -u $SUDO_USER ssh}"
 RSYNC="${MOVE_RSYNC_CMD:-rsync}"
 RSYNC_SSH="sudo -u $SUDO_USER ssh"
+RESOLVE="${MOVE_RESOLVE_CMD:-getent ahosts}"
 CONFIG="$CONFIGS_DIR/config.$DOMAIN.ini"
 KEYRING="$CONFIGS_DIR/keyring.$DOMAIN.ini"
 SITE="$APACHE_DIR/$DOMAIN.conf"
-MIGRATIONS_DIR="$APP_BASE_DIR/migrations"
+MIGRATIONS_DIR=$(migrate_dir) || error_exit "Cannot use the folder for this move's records."
 INSPECT_FILE="$MIGRATIONS_DIR/$DOMAIN.$SCRIPT_NAME.inspect"
 VARS_FILE="$MIGRATIONS_DIR/$DOMAIN.$SCRIPT_NAME.vars"
 
@@ -121,7 +138,7 @@ if [ "$RESTART" -eq 1 ]; then
     if grep -qxE 'dns|retiring|retire' "$STATE_FILE"; then
         error_exit "The move of $DOMAIN is past the DNS switch: --restart is refused. Run the same command without --restart to finish it, or finish it by hand."
     fi
-    if grep -qxE 'config_written|site_written|close' "$STATE_FILE"; then
+    if grep -qxE 'config_written|site_written|closing|close' "$STATE_FILE"; then
         error_exit "The move of $DOMAIN has already set up this server or closed the source: --restart is refused. Run it with --abort first, then start again."
     fi
     state_reset
@@ -175,6 +192,7 @@ load_kv "$VARS_FILE" VARS
 if [ -n "${VARS[from]:-}" ] && [ "${VARS[from]}" != "$FROM" ]; then
     error_exit "This move of $DOMAIN was started from ${VARS[from]}, not $FROM. Give --from ${VARS[from]}, or --restart."
 fi
+SOURCE_CHECKOUT="${SOURCE_CHECKOUT:-${VARS[source_checkout]:-}}"
 
 # --- Reaching the source ---
 
@@ -202,32 +220,36 @@ remote ()
     printf '%s\n' "$out"
 }
 
+# sender_path: the --rsync-path that reads on the source as root, through the helper's
+# rsync-sender (the sudoers rule allows that, never rsync itself).
+sender_path ()
+{
+    local helper="${VARS[helper]:-$DEFAULT_HELPER}"
+    echo "sudo -n ${helper%/*}/rsync-sender"
+}
+
 # fetch_file <source-path> <local-path>: one file from the source, read as root there; arrives 0600.
 fetch_file ()
 {
-    ( umask 077; $RSYNC -e "$RSYNC_SSH" --rsync-path="sudo -n rsync" "$FROM:$1" "$2" )
+    ( umask 077; $RSYNC -e "$RSYNC_SSH" --rsync-path="$(sender_path)" "$FROM:$1" "$2" )
 }
 
 # copy_tree <source-folder> <local-folder> [rsync options]: the folder's contents, owners by name.
+# With VANISHED_OK=1, rsync's exit 24 (files that vanished while it ran) counts as success: right
+# for the warm copy, which runs while the school is open; the final copy catches up.
 copy_tree ()
 {
-    local src="${1%/}" dst="${2%/}"
+    local src="${1%/}" dst="${2%/}" rc=0
     shift 2
     mkdir -p "$dst"
-    $RSYNC -aH --info=progress2 -e "$RSYNC_SSH" --rsync-path="sudo -n rsync" "$@" "$FROM:$src/" "$dst/"
+    $RSYNC -aH --info=progress2 -e "$RSYNC_SSH" --rsync-path="$(sender_path)" "$@" "$FROM:$src/" "$dst/" || rc=$?
+    if [ "$rc" -eq 24 ] && [ "${VANISHED_OK:-0}" = "1" ]; then
+        warn "Some files in $src vanished on $FROM while they were copied (the school is open). The final copy catches up."
+        rc=0
+    fi
+    [ "$rc" -eq 0 ] || error_exit "Copying $src from $FROM failed (rsync exit $rc)."
     chown "$WEB_OWNER" "$dst"
     chmod 750 "$dst"
-}
-
-# with_deploy_lock <command...>: runs the command holding deploy.mutex, if deploy.sh made it. Opened
-# for reading, so it is never created here: a root-owned lock file would stop deploy.sh.
-with_deploy_lock ()
-{
-    if [ -f "$DEPLOY_MUTEX" ]; then
-        ( flock -w 900 9 || { echo "A deployment still holds $DEPLOY_MUTEX after 15 minutes." >&2; exit 1; }; "$@" ) 9< "$DEPLOY_MUTEX"
-    else
-        "$@"
-    fi
 }
 
 # link_config: runs sync-configs.sh as the owner of $CONFIGS_DIR. Run as root it could create
@@ -237,7 +259,7 @@ link_config ()
     local owner
     owner=$(configs_owner)
     with_deploy_lock sudo -u "$owner" "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$LIVE_DIR" "$LIVE_DIR" > /dev/null || \
-        error_exit "sync-configs.sh failed."
+        error_exit "sync-configs.sh failed, or deploy.mutex could not be taken (see above)."
 }
 
 configs_owner ()
@@ -251,7 +273,6 @@ configs_owner ()
 # --- What to say when a run stops ---
 
 FINISH_NEEDED=0
-SOURCE_CLOSING=0
 
 print_state ()
 {
@@ -260,7 +281,7 @@ print_state ()
         src="CLOSED and being retired: its configuration may already be in configs/retired/. A re-run calls retire again."
     elif has_step retire; then
         src="RETIRED: closed, its configuration moved to configs/retired/ and its cron line commented out."
-    elif has_step close || [ "$SOURCE_CLOSING" -eq 1 ]; then
+    elif has_step close || has_step closing; then
         src="CLOSED (in maintenance mode), or closing. It stays closed; nothing here reopens it."
     else
         src="open, serving the school as before."
@@ -291,6 +312,8 @@ print_state ()
 on_exit ()
 {
     local rc=$?
+    # A second signal (a hang-up after an interrupt) must not cut the clean-up and report short.
+    trap '' HUP INT TERM
     trap - EXIT
     set +e
     mysql_tmp_cleanup
@@ -301,6 +324,8 @@ on_exit ()
                 log "Removed the sudoers rule on $FROM." > /dev/null
             elif has_step retiring; then
                 warn "Could not reach the helper on $FROM; retire may already have removed it. Check that /etc/sudoers.d/adam-migrate is gone there."
+            elif ! has_step prepare; then
+                warn "prepare did not finish on $FROM, so the sudoers rule may not exist. If /etc/sudoers.d/adam-migrate exists there, run: sudo ${VARS[helper]:-$DEFAULT_HELPER} finish $DOMAIN (it also expires by itself after 24 hours)."
             else
                 warn "Could not remove the sudoers rule on $FROM. Run there: sudo ${VARS[helper]:-$DEFAULT_HELPER} finish $DOMAIN"
             fi
@@ -324,10 +349,12 @@ prepare_source ()
     # The deploy cron line: "cd <dir> && git pull && ./deploy.sh".
     deploy_dir=$(tail -n +2 <<< "$info" | tr -d '\r' | grep -v '^[[:space:]]*#' | grep 'deploy\.sh' | \
         sed -n 's/.*cd \([^ ;&]*\) *&&.*/\1/p' | head -n 1 || true)
-    deploy_dir="${deploy_dir:-~/deploy}"
+    deploy_dir="${SOURCE_CHECKOUT:-${deploy_dir:-~/deploy}}"
     [[ "$deploy_dir" =~ ^[A-Za-z0-9._/~-]+$ ]] || error_exit "Unexpected deploy folder on $FROM: $deploy_dir"
 
     echo "Preparing $FROM: type your sudo password there when asked." >&2
+    # From here the rule may exist on the source, even if the answer below never arrives.
+    FINISH_NEEDED=1
     # Through a tty the output mixes stdout and stderr and ends lines in \r. tee shows the prompt.
     out=$($REMOTE_SSH -t "$FROM" sudo "$deploy_dir/migrate-source.sh" prepare "$DOMAIN" "$user" | tee /dev/stderr) || \
         error_exit "prepare failed on $FROM (its message is above)."
@@ -336,17 +363,27 @@ prepare_source ()
     save_var ssh_user "$user"
     save_var deploy_dir "$deploy_dir"
     save_var helper "${helper:-$DEFAULT_HELPER}"
+    [ -z "$SOURCE_CHECKOUT" ] || save_var source_checkout "$SOURCE_CHECKOUT"
 }
 
 check_destination ()
 {
-    local release
+    local release owner report
     command -v jq > /dev/null || error_exit "jq is not installed here."
     [ -L "$LIVE_DIR" ] && [ -d "$LIVE_DIR" ] || error_exit "$LIVE_DIR is not a link to a deployed release. Run deploy.sh first."
     [ -d "$CONFIGS_DIR" ] || error_exit "$CONFIGS_DIR does not exist. Run deploy.sh first."
-    configs_owner > /dev/null
-    grep -q carry_maintenance_locks "$SCRIPT_DIR/deploy.sh" 2> /dev/null || \
-        error_exit "This server's deploy.sh does not carry maintenance locks. Update this checkout first."
+    owner=$(configs_owner)
+    # The deploy.sh that matters is the one cron runs here, not necessarily this checkout's.
+    report=$(locks_carried_report "" "$owner" root)
+    case "${report%% *}" in
+        yes) ;;
+        no) error_exit "A deploy.sh that cron runs here does not carry maintenance locks (checked: ${report#* }). Update that checkout first." ;;
+        *)
+            deploy_script_carries_locks "$SCRIPT_DIR/deploy.sh" || \
+                error_exit "This server's deploy.sh ($SCRIPT_DIR/deploy.sh) does not carry maintenance locks. Update this checkout first."
+            warn "No crontab of $owner or root runs deploy.sh here; checked $SCRIPT_DIR/deploy.sh instead."
+            ;;
+    esac
 
     release=$(tr -d '[:space:]' < "$APP_BASE_DIR/current.txt" 2> /dev/null || true)
     if [ -z "${INFO[release]:-}" ] || [ "${INFO[release]}" != "$release" ]; then
@@ -367,8 +404,11 @@ check_source ()
         error_exit "The source's migrate-source.sh speaks protocol '${INFO[protocol]:-}', this script $PROTOCOL. Update both checkouts (git pull)."
     [ "${INFO[db_local]:-}" != "yes" ] || \
         error_exit "The database of $DOMAIN is on $FROM itself (db_host = ${INFO[db_host]:-}). Move it first: run move-database.sh on $FROM."
+    if [ "${INFO[locks_carried]:-}" = "unknown" ]; then
+        error_exit "No crontab on $FROM runs deploy.sh, so there is no telling whether its deployments would reopen the closed school. Give --source-checkout <path> with the deploy checkout on $FROM."
+    fi
     [ "${INFO[locks_carried]:-}" = "yes" ] || \
-        error_exit "The deploy.sh on $FROM does not carry maintenance locks, so its next deployment would reopen the closed school. Update the source's checkout (${VARS[deploy_dir]:-its deploy folder}) first."
+        error_exit "A deploy.sh on $FROM does not carry maintenance locks (${INFO[deploy_scripts]:-its deploy checkout}), so its next deployment would reopen the closed school. Update that checkout first."
     [ "${INFO[storage_keys]:-}" != "yes" ] || \
         error_exit "The configuration of $DOMAIN declares storage[...] keys. Move this school by hand."
     [ "${INFO[document_disks]:-0}" -le 1 ] || \
@@ -433,7 +473,7 @@ check_space ()
     probe=$(mktemp -d)
     for src in "$(documents_local && echo "${INFO[store_documents_root]}")" "${INFO[backup_dir]:-}"; do
         [ -n "$src" ] || continue
-        size=$($RSYNC -aH --dry-run --stats -e "$RSYNC_SSH" --rsync-path="sudo -n rsync" ${EXCLUDES[@]+"${EXCLUDES[@]}"} \
+        size=$($RSYNC -aH --dry-run --stats -e "$RSYNC_SSH" --rsync-path="$(sender_path)" ${EXCLUDES[@]+"${EXCLUDES[@]}"} \
             "$FROM:${src%/}/" "$probe/copy/" | sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' | tr -d ',.') || true
         [ -n "$size" ] || { rm -rf "$probe"; error_exit "Could not measure $src on $FROM."; }
         need=$((need + size))
@@ -451,7 +491,7 @@ check_space ()
 inspect_source ()
 {
     local out w
-    out=$(remote inspect) || error_exit "inspect failed on $FROM (its message is above)."
+    out=$(remote inspect ${SOURCE_CHECKOUT:+"$SOURCE_CHECKOUT"}) || error_exit "inspect failed on $FROM (its message is above)."
     ( umask 077; printf '%s\n' "$out" > "$INSPECT_FILE" )
     INFO=()
     WARNINGS=()
@@ -537,26 +577,37 @@ copy_data ()
     fi
 }
 
-warm_copy () { copy_data; }
+warm_copy () { VANISHED_OK=1 copy_data; }
 final_copy () { copy_data --delete; }
+
+# stage_dir: a private folder (inside the 0700 temporary folder) for files on their way into
+# configs/, which the deploy user controls. Nothing is written, chowned or chmodded inside
+# configs/ except through install_into_configs.
+stage_dir ()
+{
+    local dir="$MYSQL_TMP/stage"
+    [ -d "$dir" ] || ( umask 077; mkdir "$dir" )
+    echo "$dir"
+}
 
 install_keyring ()
 {
-    local owner tmp="$CONFIGS_DIR/.keyring.$DOMAIN.move.$$"
+    local owner tmp
     owner=$(configs_owner)
-    fetch_file "${VARS[keyring]:?no keyring path recorded}" "$tmp" || { rm -f "$tmp"; error_exit "Could not copy the keyring from $FROM."; }
-    chown "$owner:$KEYRING_GROUP" "$tmp"
-    chmod 0640 "$tmp"
-    mv -f "$tmp" "$KEYRING"
+    tmp="$(stage_dir)/keyring.ini"
+    rm -f "$tmp"
+    fetch_file "${VARS[keyring]:?no keyring path recorded}" "$tmp" || error_exit "Could not copy the keyring from $FROM."
+    install_into_configs "$tmp" "$KEYRING" "$owner" "$KEYRING_GROUP" 0640 || error_exit "Could not install the keyring as $KEYRING."
+    rm -f "$tmp"
 }
 
 install_config ()
 {
-    local owner staged="$CONFIGS_DIR/.config.$DOMAIN.move.$$"
+    local owner staged
     owner=$(configs_owner)
-    fetch_file "${INFO[config]}" "$staged" || { rm -f "$staged"; error_exit "Could not copy the configuration from $FROM."; }
-    chown "$owner:$CONFIGS_GROUP" "$staged"
-    chmod 0640 "$staged"
+    staged="$(stage_dir)/config.ini"
+    rm -f "$staged"
+    fetch_file "${INFO[config]}" "$staged" || error_exit "Could not copy the configuration from $FROM."
     if ! { ini_set "$staged" configuration installdir "$LIVE_DIR/" &&
            ini_set "$staged" settings "settings [ dir_temp ]" "$DEST_TEMP/" &&
            ini_set "$staged" settings "settings [ cron_backup_location ]" "$DEST_BACKUP/" &&
@@ -566,7 +617,8 @@ install_config ()
         error_exit "Could not rewrite the folders in the configuration."
     fi
     mark config_written
-    mv -f "$staged" "$CONFIG"
+    install_into_configs "$staged" "$CONFIG" "$owner" "$CONFIGS_GROUP" 0640 || error_exit "Could not install the configuration as $CONFIG."
+    rm -f "$staged"
     install_keyring
     link_config
     [ -L "$LIVE_DIR/config.$DOMAIN.ini" ] || error_exit "The configuration is not linked into $LIVE_DIR."
@@ -599,15 +651,57 @@ write_site ()
 EOF
     mv -f "$SITE.tmp" "$SITE"
     a2ensite "$DOMAIN.conf" > /dev/null || error_exit "a2ensite $DOMAIN.conf failed."
-    apache2ctl configtest || error_exit "The Apache configuration test failed; Apache was not reloaded."
+    if ! apache2ctl configtest; then
+        # Never leave a site enabled that breaks the next reload of every other site.
+        a2dissite "$DOMAIN.conf" > /dev/null || true
+        rm -f "$SITE"
+        error_exit "The Apache configuration test failed with the new site, so it was disabled and removed again; Apache was not reloaded."
+    fi
     service apache2 reload || error_exit "Apache did not reload."
 }
 
 close_source ()
 {
-    SOURCE_CLOSING=1
+    # Recorded first: a signal or a lost answer from here on may leave the source closed.
+    mark closing
     log "Closing $DOMAIN on $FROM. From here the school is down."
     remote close > /dev/null || error_exit "close failed on $FROM (its message is above)."
+}
+
+# drain_source: requests on the source that passed ADAM's maintenance check just before the close
+# may still write. Waits, with the school's own database login from this server's copy of the
+# configuration, until none is at work.
+drain_source ()
+{
+    local host user pass name opts
+    host=$(ini_get "$CONFIG" db_host) || error_exit "db_host is missing from $CONFIG."
+    user=$(ini_get "$CONFIG" db_user) || error_exit "db_user is missing from $CONFIG."
+    pass=$(ini_get "$CONFIG" db_pass) || error_exit "db_pass is missing from $CONFIG."
+    name=$(ini_get "$CONFIG" db_name) || error_exit "db_name is missing from $CONFIG."
+    opts=$(mysql_options drain "$host" "$user" "$pass" "$name") || error_exit "Could not write the database options file."
+    wait_for_requests_to_drain "$opts" "$DOMAIN"
+}
+
+# certificate_names: the names the certificate is to cover, the domain first.
+certificate_names ()
+{
+    local name
+    echo "$DOMAIN"
+    for name in ${INFO[aliases]:-}; do echo "$name"; done
+}
+
+# warn_unresolved_names: a name that does not resolve at all cannot get a certificate. Said before
+# the close, while there is still time to fix it or to plan to leave it out.
+warn_unresolved_names ()
+{
+    local name
+    for name in $(certificate_names); do
+        # The command is meant to split into words.
+        # shellcheck disable=SC2086
+        if ! $RESOLVE "$name" > /dev/null 2>&1; then
+            warn "$name does not resolve. The certificate cannot cover it until its DNS exists; at the certificate step you can leave it out."
+        fi
+    done
 }
 
 check_keyring ()
@@ -653,7 +747,11 @@ verify_documents ()
 # forgets the warm copy, so a re-run copies what changed and checks again.
 precheck_documents ()
 {
-    if ! ( verify_documents "$DOMAIN is still OPEN on $FROM; nothing was closed there. Check whether these files exist on $FROM, then run the same command again." ); then
+    local state="$DOMAIN is still OPEN on $FROM; nothing was closed there."
+    if has_step closing; then
+        state="$DOMAIN may be CLOSED on $FROM: an earlier run was stopped while closing it."
+    fi
+    if ! ( verify_documents "$state Check whether these files exist on $FROM, then run the same command again." ); then
         forget_step warm_copy
         exit 1
     fi
@@ -674,15 +772,16 @@ $DOMAIN is closed on both servers. Point its DNS at this server ($address):
 EOF
     for name in ${INFO[aliases]:-}; do echo "  $name" >&2; done
     echo "(For a Cloudflare custom hostname, change its custom origin's record.)" >&2
+    echo "The certificate will cover: $(certificate_names | paste -sd ' ' -)" >&2
     echo -n "Press Enter once DNS points here: " >&2
     read -r _ || error_exit "No input to wait on."
 }
 
 get_certificate ()
 {
-    local -a names=(-d "$DOMAIN")
-    local name
-    for name in ${INFO[aliases]:-}; do names+=(-d "$name"); done
+    local -a names=() args=() kept=()
+    local name other answer drop command
+    mapfile -t names < <(certificate_names)
     if [ -n "${INFO[aliases]:-}" ]; then
         cat >&2 <<EOF
 
@@ -700,10 +799,47 @@ EOF
         echo -n "Press Enter once the rule is in place (or none is needed): " >&2
         read -r _ || error_exit "No input to wait on."
     fi
-    until certbot --apache --cert-name "$DOMAIN" "${names[@]}"; do
-        echo "DNS has not reached this server yet (certbot failed above). The school is closed on both servers." >&2
-        echo -n "Press Enter to try again once DNS points here: " >&2
-        read -r _ || error_exit "No input to wait on."
+    while true; do
+        args=()
+        for name in "${names[@]}"; do args+=(-d "$name"); done
+        if certbot --apache --cert-name "$DOMAIN" "${args[@]}"; then
+            return 0
+        fi
+        command="sudo certbot --apache --cert-name $DOMAIN ${args[*]}"
+        cat >&2 <<EOF
+
+certbot failed (above). The school is closed on both servers. Names asked for: ${names[*]}
+  1  try again (once DNS for every name points here)
+  2  leave out some of the aliases, then try again
+  3  carry on without a certificate: the school opens over HTTP only; run certbot later
+EOF
+        echo -n "Choose 1, 2 or 3 [1]: " >&2
+        read -r answer || error_exit "No input to wait on. The school is closed on both servers; run the same command again."
+        case "$answer" in
+            "" | 1) ;;
+            2)
+                echo -n "Aliases to leave out (separated by spaces): " >&2
+                read -r drop || error_exit "No input to wait on."
+                for name in $drop; do
+                    if [ "$name" = "$DOMAIN" ]; then
+                        echo "$DOMAIN itself cannot be left out." >&2
+                    elif printf '%s\n' "${names[@]}" | grep -qxF -- "$name"; then
+                        kept=()
+                        for other in "${names[@]}"; do [ "$other" = "$name" ] || kept+=("$other"); done
+                        names=("${kept[@]}")
+                        log "Left $name out of the certificate."
+                    else
+                        echo "$name is not on the certificate." >&2
+                    fi
+                done
+                ;;
+            3)
+                save_var certificate_later "$command"
+                warn "No certificate yet: $DOMAIN opens over HTTP only. Once DNS points here, run: $command"
+                return 0
+                ;;
+            *) echo "Not a choice: $answer" >&2 ;;
+        esac
     done
 }
 
@@ -779,17 +915,25 @@ abort_move ()
         log "Removed the configuration, keyring and maintenance lock of $DOMAIN here."
     fi
 
-    # The source. A failed run removed the sudoers rule, so prepare again when needed.
-    step prepare prepare_source
-    FINISH_NEEDED=1
-    remote reopen > /dev/null || error_exit "reopen failed on $FROM (its message is above)."
-    log "Reopened $DOMAIN on $FROM."
-    FINISH_NEEDED=0
-    remote finish > /dev/null || warn "Could not remove the sudoers rule on $FROM. Run there: sudo ${VARS[helper]:-$DEFAULT_HELPER} finish $DOMAIN"
+    # The source, only when this move began to close it: a source never closed is left alone.
+    if has_step closing || has_step close; then
+        # A failed run removed the sudoers rule, so prepare again when needed.
+        step prepare prepare_source
+        FINISH_NEEDED=1
+        remote reopen > /dev/null || error_exit "reopen failed on $FROM (its message is above)."
+        log "Reopened $DOMAIN on $FROM."
+        FINISH_NEEDED=0
+        remote finish > /dev/null || warn "Could not remove the sudoers rule on $FROM. Run there: sudo ${VARS[helper]:-$DEFAULT_HELPER} finish $DOMAIN"
+        echo "Aborted: $DOMAIN is open on $FROM again." >&2
+    else
+        if has_step prepare; then
+            remote finish > /dev/null || warn "Could not remove the sudoers rule on $FROM. Run there: sudo ${VARS[helper]:-$DEFAULT_HELPER} finish $DOMAIN"
+        fi
+        echo "Aborted: the source was never closed, so $DOMAIN still runs on $FROM as before." >&2
+    fi
 
     state_reset
     rm -f "$INSPECT_FILE" "$VARS_FILE"
-    echo "Aborted: $DOMAIN is open on $FROM again." >&2
     if [ -n "${VARS[school]:-}" ] && [ -d "$WEBDATA/adam/${VARS[school]}" ]; then
         echo "Copied data stays here: $WEBDATA/adam/${VARS[school]} and $WEBDATA/temp/${VARS[school]}. Remove them when no longer wanted: a new move refuses that folder while it exists." >&2
     fi
@@ -811,6 +955,8 @@ if [ "$ABORT" -eq 1 ]; then
 fi
 
 if ! has_step retire; then
+    # prepare_source sets FINISH_NEEDED before it asks the source; a recorded prepare means the
+    # rule from an earlier run may still be there.
     step prepare prepare_source
     FINISH_NEEDED=1
 fi
@@ -843,8 +989,10 @@ if ! has_step retire && ! has_step retiring; then
     else
         precheck_documents
     fi
+    warn_unresolved_names
     close_source
     mark close
+    drain_source
 fi
 step final_copy final_copy
 step keyring_check check_keyring
@@ -860,23 +1008,31 @@ step health health_check
 SRC_CONFIGS=$(dirname "${INFO[config]}")
 SRC_LIVE="$(dirname "$SRC_CONFIGS")/live"
 RETIRED="$SRC_CONFIGS/retired/${VARS[retired_on]:-$(date +%F)}"
+OWNER=$(configs_owner)
 log "$DOMAIN now runs on this server; it is retired on $FROM."
 cat <<DONE
 
 $DOMAIN is open on this server and retired on $FROM.
 
 ROLLBACK (only while nothing written here since the move needs keeping):
-  1. Here: sudo -u www-data php $LIVE_DIR/adam maintenance:enable --config=$DOMAIN
-  2. Point DNS for $DOMAIN ${INFO[aliases]:+(and ${INFO[aliases]}) }back at $FROM.
-  3. On $FROM, put the configuration and keyring back and link them:
+  1. Here, close the school: sudo -u www-data php $LIVE_DIR/adam maintenance:enable --config=$DOMAIN
+  2. Here, stop serving it:
+       sudo crontab -u www-data -e     (Here, delete the line with --config=$DOMAIN)
+       sudo a2dissite $DOMAIN.conf && sudo systemctl reload apache2   (and $DOMAIN-le-ssl.conf, which certbot made)
+       sudo -u $OWNER mkdir -p $CONFIGS_DIR/retired
+       sudo -u $OWNER mv $CONFIG $KEYRING $CONFIGS_DIR/retired/
+       sudo -u $OWNER $SCRIPT_DIR/sync-configs.sh $CONFIGS_DIR $LIVE_DIR $LIVE_DIR
+  3. Point DNS for $DOMAIN ${INFO[aliases]:+(and ${INFO[aliases]}) }back at $FROM.
+  4. On $FROM, put the configuration and keyring back and link them:
        sudo mv $RETIRED/config.$DOMAIN.ini $RETIRED/keyring.$DOMAIN.ini $SRC_CONFIGS/
        sudo -u ${VARS[ssh_user]:-<deploy user>} ${VARS[deploy_dir]:-<deploy folder>}/sync-configs.sh $SRC_CONFIGS $SRC_LIVE $SRC_LIVE
-  4. On $FROM, enable the Apache sites and uncomment the cron line ("# moved to ..."):
+  5. On $FROM, enable the Apache sites and uncomment the cron line ("# moved to ..."):
        sudo a2ensite $DOMAIN.conf && sudo systemctl reload apache2   (and $DOMAIN-le-ssl.conf if it exists)
        sudo crontab -u www-data -e
-  5. Copy documents added here back to $FROM:${INFO[store_documents_root]:-<documents folder>}
+  6. Copy documents added here back to $FROM:${INFO[store_documents_root]:-<documents folder>}
      (from $DEST_DOCREP/).
-  6. On $FROM: sudo -u www-data php $SRC_LIVE/adam maintenance:disable --config=$DOMAIN
+  7. On $FROM: sudo -u www-data php $SRC_LIVE/adam maintenance:disable --config=$DOMAIN
+     If that fails: sudo rm $SRC_LIVE/.maintenance.$DOMAIN
 
 CLEAN-UP on $FROM, once the school has run here for a while:
   sudo rm -rf $RETIRED
@@ -886,5 +1042,12 @@ CLEAN-UP on $FROM, once the school has run here for a while:
 And the source's database grant on ${INFO[db_host]:-the database server}:
   SELECT user, host FROM mysql.user WHERE user = '${VARS[db_user]:-<db user>}';
   DROP USER '${VARS[db_user]:-<db user>}'@'<the address of $FROM>';
+Here, so key rotation stops waiting for the source's keyring report:
+  sudo -u www-data php $LIVE_DIR/adam secrets:check --config=$DOMAIN --forget=${INFO[hostname]:-<host name of the source>}
 If you added a Cloudflare rule for the certificate, delete it now.
 DONE
+if [ -n "${VARS[certificate_later]:-}" ]; then
+    echo ""
+    echo "NO CERTIFICATE YET: $DOMAIN is served over HTTP only. Once DNS points here, run:"
+    echo "  ${VARS[certificate_later]}"
+fi

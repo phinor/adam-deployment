@@ -45,6 +45,7 @@ FROM="deployer@old.example.org"
 ME=$(id -un)
 MY_GROUP=$(id -gn)
 HELPER="/usr/local/lib/adam-migrate/migrate-source.sh"
+SENDER="/usr/local/lib/adam-migrate/rsync-sender"
 
 mkdir -p "$WORK/bin"
 
@@ -74,6 +75,7 @@ if [ "$sub" = "close" ] && [ -e "$FAKE_RETIRED" ]; then
     exit 1
 fi
 [ "$sub" = "close" ] && [ -n "${FAKE_SLEEP_CLOSE:-}" ] && sleep 20
+[ "$sub" = "finish" ] && [ -n "${FAKE_SLEEP_FINISH:-}" ] && sleep 2
 if [ "$sub" = "retire" ]; then
     touch "$FAKE_RETIRED"
     # The work is done but the answer never arrives (the connection drops).
@@ -109,6 +111,7 @@ src="${src#*:}"
 if [[ "$src" == */ ]]; then
     mkdir -p "$dst"
     cp -a "$FAKE_SRC_ROOT$src." "$dst"
+    exit "${FAKE_RSYNC_RC:-0}"
 else
     cp "$FAKE_SRC_ROOT$src" "$dst"
 fi
@@ -138,16 +141,64 @@ cat > "$WORK/bin/mysql" <<'FAKE'
 #!/bin/bash
 if [ "$1" = "--version" ]; then echo "mysql  Ver 8.0.36"; exit 0; fi
 echo "mysql $*" >> "$FAKE_LOG"
+case "$*" in
+    *PROCESSLIST*) echo "${FAKE_BUSY_REQUESTS:-0}" ;;
+esac
 exit 0
 FAKE
 
+# crontab: www-data's table is $FAKE_CRON; any other user's is $FAKE_CRON_DIR/<user>.
 cat > "$WORK/bin/crontab" <<'FAKE'
 #!/bin/bash
 echo "crontab $*" >> "$FAKE_LOG"
-for a in "$@"; do
-    [ "$a" = "-l" ] && { cat "$FAKE_CRON" 2> /dev/null; exit 0; }
-    [ "$a" = "-" ] && { cat > "$FAKE_CRON"; exit 0; }
+user="" list=0 write=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -u) user="$2"; shift ;;
+        -l) list=1 ;;
+        -) write=1 ;;
+    esac
+    shift
 done
+if [ "$list" -eq 1 ]; then
+    if [ "$user" = "www-data" ]; then cat "$FAKE_CRON" 2> /dev/null; exit 0; fi
+    [ -f "$FAKE_CRON_DIR/$user" ] || { echo "no crontab for $user" >&2; exit 1; }
+    cat "$FAKE_CRON_DIR/$user"
+    exit 0
+fi
+[ "$write" -eq 1 ] && cat > "$FAKE_CRON"
+exit 0
+FAKE
+
+# Name lookups: every name resolves except those in $FAKE_UNRESOLVED.
+cat > "$WORK/fake-resolve" <<'FAKE'
+#!/bin/bash
+for name in "$@"; do :; done
+for bad in ${FAKE_UNRESOLVED:-}; do [ "$name" = "$bad" ] && exit 2; done
+echo "192.0.2.10 STREAM $name"
+FAKE
+
+# certbot: logs; fails while $FAKE_CERTBOT_FAILS (a counter file) holds a number above 0, or
+# whenever its arguments include $FAKE_CERTBOT_BAD_NAME.
+cat > "$WORK/bin/certbot" <<'FAKE'
+#!/bin/bash
+echo "certbot $*" >> "$FAKE_LOG"
+if [ -n "${FAKE_CERTBOT_BAD_NAME:-}" ]; then
+    for a in "$@"; do [ "$a" = "$FAKE_CERTBOT_BAD_NAME" ] && exit 1; done
+fi
+if [ -n "${FAKE_CERTBOT_FAILS:-}" ] && [ "$(cat "$FAKE_CERTBOT_FAILS")" -gt 0 ]; then
+    echo $(( $(cat "$FAKE_CERTBOT_FAILS") - 1 )) > "$FAKE_CERTBOT_FAILS"
+    exit 1
+fi
+exit 0
+FAKE
+
+# apache2ctl: logs; configtest fails when $FAKE_FAIL_CONFIGTEST is set.
+cat > "$WORK/bin/apache2ctl" <<'FAKE'
+#!/bin/bash
+echo "apache2ctl $*" >> "$FAKE_LOG"
+[ "$1" = "configtest" ] && [ -n "${FAKE_FAIL_CONFIGTEST:-}" ] && exit 1
+exit 0
 FAKE
 
 # sudo: logs, drops "-u <user>" and runs the rest as this user.
@@ -158,10 +209,10 @@ echo "sudo $*" >> "$FAKE_LOG"
 exec "$@"
 FAKE
 
-for c in a2ensite a2dissite apache2ctl service certbot; do
+for c in a2ensite a2dissite service; do
     printf '#!/bin/bash\necho "%s $*" >> "$FAKE_LOG"\n' "$c" > "$WORK/bin/$c"
 done
-chmod +x "$WORK/fake-remote" "$WORK/fake-rsync" "$WORK/fake-adam" "$WORK/bin/"*
+chmod +x "$WORK/fake-remote" "$WORK/fake-rsync" "$WORK/fake-adam" "$WORK/fake-resolve" "$WORK/bin/"*
 
 # --- The source's files ---
 SRC="$WORK/src"
@@ -216,7 +267,9 @@ school_folder=school
 aliases=www.$DOMAIN
 release=2026.12.1
 locks_carried=yes
+deploy_scripts=/home/deployer/deploy/deploy.sh
 mirrored=no
+hostname=oldhost
 warning=$DOMAIN has no keyring file yet.
 OUT
     for line in "$@"; do
@@ -234,6 +287,9 @@ new_case ()
     echo "2026.12.1" > "$BASE/current.txt"
     : > "$BASE/deploy.mutex"
     : > "$BASE/fake.log"
+    # The configs owner's crontab runs this checkout's deploy.sh, which carries the locks.
+    mkdir -p "$BASE/crontabs"
+    echo "*/5 * * * * cd $ROOT && git pull && ./deploy.sh >> /var/log/deployment.log 2>&1" > "$BASE/crontabs/$ME"
     inspect_fixture
     STATE="$BASE/migrations/$DOMAIN.move-school.state"
 }
@@ -247,6 +303,8 @@ move_env ()
         MOVE_WEB_OWNER="$ME:$MY_GROUP" CONFIGS_GROUP="$MY_GROUP" ADAM_KEYRING_GROUP="$MY_GROUP"
         FAKE_LOG="$BASE/fake.log" FAKE_INSPECT="$BASE/inspect.txt" FAKE_SRC_ROOT="$SRC"
         FAKE_DOMAIN="$DOMAIN" FAKE_CRON="$BASE/cron" FAKE_LIVE="$BASE/live" FAKE_RETIRED="$BASE/retired"
+        FAKE_CRON_DIR="$BASE/crontabs" MOVE_RESOLVE_CMD="$WORK/fake-resolve"
+        MIGRATE_DRAIN_GRACE_SECONDS=0 MIGRATE_POLL_SECONDS=1 MIGRATE_DRAIN_WAIT_SECONDS=2
         PATH="$WORK/bin:$PATH")
     OUT="$BASE/out.txt"
     printf '\n\n\n\n\n\n\n\n' > "$BASE/input"
@@ -378,7 +436,7 @@ check "documents verified" contains "$LOG" "adam docrep:storage-status --verify 
 check "health checked" contains "$LOG" "adam health:check --deep --config=$DOMAIN"
 check "the destination is closed before the source" before "$LOG" "adam maintenance:enable" "remote close"
 check "the source is closed before the destination opens" before "$LOG" "remote close" "adam maintenance:disable"
-check "the final copy follows the close" before "$LOG" "remote close" "rsync -aH --info=progress2 -e sudo -u $ME ssh --rsync-path=sudo -n rsync --exclude=/thumbs/ --delete"
+check "the final copy follows the close" before "$LOG" "remote close" "rsync -aH --info=progress2 -e sudo -u $ME ssh --rsync-path=sudo -n $SENDER --exclude=/thumbs/ --delete"
 check "retire names this server" contains "$LOG" "remote retire $FROM sudo -n $HELPER retire $DOMAIN $(hostname -f 2> /dev/null | sed 's/\.$//' || hostname)"
 check "retire is the last remote call" last_remote_is "$LOG" "retire"
 check "finish is not called after retire" lacks "$LOG" "remote finish"
@@ -389,6 +447,19 @@ check "rollback names the source" contains "$OUT" "$FROM"
 check "the password is never printed" lacks "$OUT" "Pw-secret_42"
 check "the password is not in the state folder" bash -c '! grep -rq "Pw-secret_42" "$1"' _ "$BASE/migrations"
 check "every step recorded" has_line "$STATE" "health"
+check "every rsync reads through the wrapper" [ "$(grep '^rsync ' "$LOG" | grep -vc -- "--rsync-path=sudo -n $SENDER ")" -eq 0 ]
+check "the configuration is not staged inside configs" [ "$(grep '^rsync ' "$LOG" | grep -c " $BASE/configs/")" -eq 0 ]
+check "configuration mode 0640" [ "$(stat -c %a "$CONF")" = "640" ]
+check "requests are drained after the source closes" before "$LOG" "remote close" "PROCESSLIST"
+check "requests are drained before the final copy" before "$LOG" "PROCESSLIST" "ssh --rsync-path=sudo -n $SENDER --exclude=/thumbs/ --delete"
+check "the drain uses the school's database login" contains "$LOG" "mysql --defaults-extra-file="
+check "the source state is recorded as closing first" has_line "$STATE" "closing"
+check "the DNS prompt lists the certificate's names" contains "$OUT" "The certificate will cover: $DOMAIN www.$DOMAIN"
+check "rollback: retire the configuration here" contains "$OUT" "mv $CONF $BASE/configs/keyring.$DOMAIN.ini $BASE/configs/retired/"
+check "rollback: disable the site here" contains "$OUT" "a2dissite $DOMAIN.conf"
+check "rollback: remove the cron line here" contains "$OUT" "Here, delete the line with --config=$DOMAIN"
+check "rollback: remove the source's maintenance file if needed" contains "$OUT" "/srv/adam/live/.maintenance.$DOMAIN"
+check "clean-up: forget the source's keyring node" contains "$OUT" "secrets:check --config=$DOMAIN --forget=oldhost"
 
 # --- 4. A re-run skips what is done ---
 new_case
@@ -516,7 +587,7 @@ check "missing documents before the close: the state report says the source is o
 : > "$BASE/fake.log"
 run_move "$DOMAIN" --from "$FROM"
 check "after the fix, the re-run exits 0" [ "$STATUS" -eq 0 ]
-check "after the fix, the re-run copies warm again" contains "$BASE/fake.log" "rsync -aH --info=progress2 -e sudo -u $ME ssh --rsync-path=sudo -n rsync --exclude=/thumbs/ deployer"
+check "after the fix, the re-run copies warm again" contains "$BASE/fake.log" "rsync -aH --info=progress2 -e sudo -u $ME ssh --rsync-path=sudo -n $SENDER --exclude=/thumbs/ deployer"
 
 # --- 9. --restart part-way through ---
 for done_step in config_written close; do
@@ -565,6 +636,144 @@ if command -v setsid > /dev/null; then
 else
     echo "skip: setsid is not installed, so the signal tests cannot run."
 fi
+
+# --- 11. A second signal while the first is being handled does not cut the report short ---
+if command -v setsid > /dev/null; then
+    new_case
+    move_env
+    setsid env "${ENV[@]}" FAKE_SLEEP_CLOSE=1 FAKE_SLEEP_FINISH=1 bash "$SCRIPT" "$DOMAIN" --from "$FROM" > "$OUT" 2>&1 < "$BASE/input" &
+    pid=$!
+    if wait_for "$BASE/fake.log" "remote close"; then
+        sleep 0.3
+        kill -HUP -- -"$pid" 2> /dev/null || kill -HUP "$pid"
+        if wait_for "$BASE/fake.log" "remote finish"; then
+            kill -TERM "$pid" 2> /dev/null
+        fi
+    fi
+    wait "$pid"
+    check "a second signal during the clean-up: exits non-zero" [ $? -ne 0 ]
+    check "a second signal during the clean-up: still reports the state" contains "$OUT" "The move of $DOMAIN stopped."
+    check "a signal during the close: the state report says the source may be closed" contains "$OUT" "CLOSED"
+    check "a signal during the close: closing is recorded" has_line "$STATE" "closing"
+    : > "$BASE/fake.log"
+    run_move "$DOMAIN" --from "$FROM" --abort
+    check "abort after an interrupted close reopens the source" contains "$BASE/fake.log" "remote reopen"
+fi
+
+# --- 12. Requests still at work after the close stop the move before the final copy ---
+new_case
+FAKE_BUSY_REQUESTS=2 run_move "$DOMAIN" --from "$FROM"
+check "busy requests after the close: exits 1" [ "$STATUS" -eq 1 ]
+check "busy requests after the close: names the count" contains "$OUT" "2 connection"
+check "busy requests after the close: no final copy" lacks "$BASE/fake.log" "--delete"
+check "busy requests after the close: never opens here" lacks "$BASE/fake.log" "adam maintenance:disable"
+check "busy requests after the close: says the school stays closed" contains "$OUT" "stays closed"
+
+# --- 13. --abort before the source was ever closed leaves the source alone ---
+new_case
+FAKE_MISSING=1 run_move "$DOMAIN" --from "$FROM"
+: > "$BASE/fake.log"
+run_move "$DOMAIN" --from "$FROM" --abort
+check "abort when never closed: exits 0" [ "$STATUS" -eq 0 ]
+check "abort when never closed: does not prepare the source" lacks "$BASE/fake.log" "remote prepare"
+check "abort when never closed: does not reopen the source" lacks "$BASE/fake.log" "remote reopen"
+check "abort when never closed: removes the configuration here" [ ! -e "$BASE/configs/config.$DOMAIN.ini" ]
+check "abort when never closed: says the source was never closed" contains "$OUT" "never closed"
+
+# A run stopped while closing: the document check before the close no longer says the source is open.
+new_case
+mkdir -p "$BASE/migrations"
+printf 'closing\n' > "$STATE"
+FAKE_MISSING=1 run_move "$DOMAIN" --from "$FROM"
+check "precheck after an interrupted close: exits 1" [ "$STATUS" -eq 1 ]
+check "precheck after an interrupted close: does not claim the source is open" lacks "$OUT" "still OPEN"
+check "precheck after an interrupted close: says it may be closed" contains "$OUT" "may be CLOSED"
+check "precheck after an interrupted close: the state report says closed" contains "$OUT" "CLOSED (in maintenance mode), or closing"
+new_case
+mkdir -p "$BASE/migrations"
+printf 'prepare\ninspect\nclosing\n' > "$STATE"
+run_move "$DOMAIN" --from "$FROM" --restart
+check "--restart after closing: refused" [ "$STATUS" -eq 1 ]
+
+# --- 14. A failed prepare still asks the source to remove the rule ---
+new_case
+FAKE_FAIL_PREPARE="sudo: a password is required" run_move "$DOMAIN" --from "$FROM"
+check "failed prepare: exits 1" [ "$STATUS" -eq 1 ]
+check "failed prepare: asks the source to finish" contains "$BASE/fake.log" "remote finish"
+
+# --- 15. The Apache site is removed again when Apache refuses it ---
+new_case
+FAKE_FAIL_CONFIGTEST=1 run_move "$DOMAIN" --from "$FROM"
+check "failed configtest: exits 1" [ "$STATUS" -eq 1 ]
+check "failed configtest: disables the site" contains "$BASE/fake.log" "a2dissite $DOMAIN.conf"
+check "failed configtest: removes the site file" [ ! -e "$BASE/sites-available/$DOMAIN.conf" ]
+check "failed configtest: Apache is not reloaded" lacks "$BASE/fake.log" "service apache2 reload"
+check "failed configtest: the source is never closed" lacks "$BASE/fake.log" "remote close"
+
+# --- 16. The certificate step has a way forward ---
+new_case
+echo 1 > "$BASE/certbot-fails"
+printf '\n\n1\n' > "$BASE/answers"
+move_env
+env "${ENV[@]}" FAKE_CERTBOT_FAILS="$BASE/certbot-fails" bash "$SCRIPT" "$DOMAIN" --from "$FROM" > "$OUT" 2>&1 < "$BASE/answers"
+check "certbot fails once, retry: exits 0" [ $? -eq 0 ]
+check "certbot fails once, retry: certbot ran twice" [ "$(grep -c '^certbot ' "$BASE/fake.log")" -eq 2 ]
+
+new_case
+printf '\n\n2\nwww.%s\n' "$DOMAIN" > "$BASE/answers"
+move_env
+env "${ENV[@]}" FAKE_CERTBOT_BAD_NAME="www.$DOMAIN" bash "$SCRIPT" "$DOMAIN" --from "$FROM" > "$OUT" 2>&1 < "$BASE/answers"
+check "a failing alias left out: exits 0" [ $? -eq 0 ]
+check "a failing alias left out: the second request leaves it out" has_line "$BASE/fake.log" "certbot --apache --cert-name $DOMAIN -d $DOMAIN"
+
+new_case
+echo 99 > "$BASE/certbot-fails"
+printf '\n\n3\n' > "$BASE/answers"
+move_env
+env "${ENV[@]}" FAKE_CERTBOT_FAILS="$BASE/certbot-fails" bash "$SCRIPT" "$DOMAIN" --from "$FROM" > "$OUT" 2>&1 < "$BASE/answers"
+check "HTTP only: exits 0" [ $? -eq 0 ]
+check "HTTP only: the school opens" contains "$BASE/fake.log" "adam maintenance:disable"
+check "HTTP only: prints the certbot command to run later" contains "$OUT" "sudo certbot --apache --cert-name $DOMAIN -d $DOMAIN -d www.$DOMAIN"
+
+new_case
+printf '\n\n\n' > "$BASE/answers"
+move_env
+env "${ENV[@]}" FAKE_UNRESOLVED="www.$DOMAIN" bash "$SCRIPT" "$DOMAIN" --from "$FROM" > "$OUT" 2>&1 < "$BASE/answers"
+check "an alias that does not resolve is named before the close" before "$OUT" "www.$DOMAIN does not resolve" "Closing $DOMAIN on $FROM"
+
+# --- 17. Vanished files: harmless in the warm copy, an error in the final copy ---
+new_case
+FAKE_RSYNC_RC=24 run_move "$DOMAIN" --from "$FROM"
+check "rsync exit 24: the warm copy counts as done" has_line "$STATE" "warm_copy"
+check "rsync exit 24: the warm copy says files vanished" contains "$OUT" "vanished"
+check "rsync exit 24: the final copy fails" [ "$STATUS" -eq 1 ]
+check "rsync exit 24: the final copy is not recorded" lacks_line "$STATE" "final_copy"
+
+# --- 18. Which deploy.sh carries the locks ---
+refused "the source's cron deploy.sh is unknown" "--source-checkout" locks_carried=unknown
+new_case
+inspect_fixture locks_carried=unknown
+run_move "$DOMAIN" --from "$FROM" --source-checkout /opt/deploy
+check "--source-checkout is passed to inspect" contains "$BASE/fake.log" "inspect $DOMAIN /opt/deploy"
+check "--source-checkout is where prepare runs from" contains "$BASE/fake.log" "sudo /opt/deploy/migrate-source.sh prepare $DOMAIN deployer"
+run_move "$DOMAIN" --from "$FROM" --source-checkout relative/deploy
+check "a relative --source-checkout exits 2" [ "$STATUS" -eq 2 ]
+
+new_case
+mkdir -p "$BASE/olddeploy/lib"
+printf '#!/bin/bash\n# carry_maintenance_locks once lived here\n' > "$BASE/olddeploy/deploy.sh"
+cp "$ROOT/lib/maintenance.sh" "$BASE/olddeploy/lib/"
+echo "*/5 * * * * $BASE/olddeploy/deploy.sh" > "$BASE/crontabs/root"
+run_move "$DOMAIN" --from "$FROM"
+check "a cron deploy.sh here that does not carry locks: exits 1" [ "$STATUS" -eq 1 ]
+check "a cron deploy.sh here that does not carry locks: names it" contains "$OUT" "$BASE/olddeploy/deploy.sh"
+check "a cron deploy.sh here that does not carry locks: never closes the source" lacks "$BASE/fake.log" "remote close"
+
+new_case
+rm -f "$BASE/crontabs/$ME"
+run_move "$DOMAIN" --from "$FROM"
+check "no cron deploy.sh here: the move goes on" [ "$STATUS" -eq 0 ]
+check "no cron deploy.sh here: says so" contains "$OUT" "No crontab"
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."
