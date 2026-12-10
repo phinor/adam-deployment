@@ -103,27 +103,29 @@ ini_get ()
 # ini_set <file> <section> <key> <value>: replaces the first line whose key matches, or adds
 # "<key> = <value>" under [<section>] (adding the section at the end if missing). The file is
 # rewritten through <file>.tmp.$$ and renamed, keeping mode, owner and group.
-# A value outside [A-Za-z0-9_./:@-] is written in double quotes. PHP's ini parser has no way to
-# write a double quote inside quotes, a backslash just before the closing quote, or "${"
-# (interpolation), so those values are refused (exit 1) and the file is left alone.
+# Every value except a purely numeric one is written in double quotes, because PHP reads bare
+# words such as yes, no, on, off, null, true, false and none as keywords. PHP's ini parser has no
+# faithful way to write a double quote, a backslash or "${" (interpolation) inside quotes, so
+# those values are refused (exit 1) and the file is left alone.
+# The temporary file is created under umask 077, so it is never readable by others.
 ini_set ()
 {
     local file="$1" section="$2" key="$3" value="$4" tmp="$1.tmp.$$" text
 
     case "$value" in
-        *\"* | *\\ | *'${'* | *$'\n'* | *$'\r'*)
+        *\"* | *\\* | *'${'* | *$'\n'* | *$'\r'*)
             echo "ini_set: cannot write that value for $key in a PHP ini file" >&2
             return 1
             ;;
     esac
 
-    if [[ -n "$value" && "$value" =~ ^[A-Za-z0-9_./:@-]+$ ]]; then
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
         text="$value"
     else
         text="\"$value\""
     fi
 
-    if ! KEY="$key" SECTION="$section" TEXT="$text" awk '
+    if ! ( umask 077; KEY="$key" SECTION="$section" TEXT="$text" awk '
         function squeeze(s) { gsub(/[ \t\r]+/, "", s); return s }
         BEGIN { want = squeeze(ENVIRON["KEY"]); sec = ENVIRON["SECTION"]; line = ENVIRON["KEY"] " = " ENVIRON["TEXT"] }
         { lines[++n] = $0 }
@@ -149,7 +151,7 @@ ini_set ()
             }
             for (i = 1; i <= n; i++) print lines[i]
         }
-    ' "$file" > "$tmp"; then
+    ' "$file" > "$tmp" ); then
         rm -f "$tmp"
         return 1
     fi
@@ -209,7 +211,12 @@ step ()
         return 0
     fi
     log "Step '$name'..." > /dev/null
-    "$@" || return $?
+    # A plain command, not "$@" || ...: errexit must stay active inside the function. Under
+    # set -e a failure stops the caller here, before the record is written.
+    local rc=0
+    "$@"
+    rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
     echo "$name" >> "$STATE_FILE"
 }
 

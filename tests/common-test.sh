@@ -100,7 +100,7 @@ ini_set "$INI" settings 'settings [ docrep_location ]' /y/
 check "ini_set rewrites in place (same line count)" equals "$(wc -l < "$INI")" "$BEFORE"
 check "ini_set value is read back" equals "$(ini_get "$INI" 'settings[docrep_location]')" "/y/"
 
-for pass in 'a$b=c!d@e^f' 'sp ace' 'back\slash' '${notvar}x' '#hash' ''; do
+for pass in 'a$b=c!d@e^f#g' 'sp ace' '${notvar}x' '#hash' 'yes' 'null' ''; do
     ini_set "$INI" database db_pass "$pass" 2> /dev/null
     GOT=$(ini_get "$INI" db_pass)
     if [ "${pass#*'${'}" != "$pass" ]; then
@@ -117,8 +117,9 @@ cp "$INI" "$WORK/before.ini"
 ini_set "$INI" database db_pass 'bad"quote' 2> /dev/null
 check "a value with a double quote is refused" equals "$?" 1
 check "the file is unchanged after a refusal" cmp -s "$INI" "$WORK/before.ini"
-ini_set "$INI" database db_pass 'trailing\' 2> /dev/null
-check "a value ending in a backslash is refused" equals "$?" 1
+ini_set "$INI" database db_pass 'back\slash' 2> /dev/null
+check "a value with a backslash is refused" equals "$?" 1
+check "the file is unchanged after a backslash refusal" cmp -s "$INI" "$WORK/before.ini"
 check "no temporary file is left behind" equals "$(ls "$WORK" | grep -c 'a.ini.tmp')" 0
 
 ini_set "$INI" database db_port 3307
@@ -130,6 +131,31 @@ check "ini_set adds a missing section" equals "$(awk '/^\[/{s=$0} /^thing/{print
 chmod 640 "$INI"
 ini_set "$INI" database db_host 10.0.0.9
 check "ini_set keeps mode 640" equals "$(stat -c %a "$INI")" 640
+
+# umask: the temporary file is never more permissive than the target
+chmod 600 "$INI"
+( umask 022; ini_set "$INI" database db_host 10.0.0.10 )
+check "ini_set under umask 022 keeps mode 600" equals "$(stat -c %a "$INI")" 600
+check "ini_set leaves no temporary file" equals "$(ls "$WORK" | grep -c 'a.ini.tmp')" 0
+
+# PHP reads back what was written
+if command -v php > /dev/null; then
+    PINI="$WORK/p.ini"
+    printf '[s]\n' > "$PINI"
+    ini_set "$PINI" s pw 'a$b!c@d^e=f#g'
+    ini_set "$PINI" s word yes
+    ini_set "$PINI" s nothing null
+    ini_set "$PINI" s path /var/webdata/adam/x/docrep/
+    ini_set "$PINI" s num 3306
+    PHPOUT=$(php -r 'foreach (parse_ini_file($argv[1], true)["s"] as $k => $v) echo $k, "=", var_export($v, true), "\n";' "$PINI")
+    check "PHP reads the password back" grep -qxF "pw='a\$b!c@d^e=f#g'" <<< "$PHPOUT"
+    check "PHP reads yes as the string" grep -qxF "word='yes'" <<< "$PHPOUT"
+    check "PHP reads null as the string" grep -qxF "nothing='null'" <<< "$PHPOUT"
+    check "PHP reads the path back" grep -qxF "path='/var/webdata/adam/x/docrep/'" <<< "$PHPOUT"
+    check "PHP reads the number back" grep -qxF "num='3306'" <<< "$PHPOUT"
+else
+    fail "php is needed for the read-back tests"
+fi
 
 # --- 7. is_local_db_host ---
 check "localhost is local" is_local_db_host localhost
@@ -154,6 +180,22 @@ check "a different step runs" equals "$(wc -l < "$COUNT_FILE")" 2
 failing () { return 3; }
 ( step broken failing ) 2> /dev/null
 check "a failing step is not recorded" equals "$(grep -c '^broken$' "$APP_BASE_DIR/migrations/school.test.migrate.state")" 0
+# a failing step under set -e stops the script and is not recorded
+cat > "$WORK/stepfail.sh" <<STEPEOF
+set -euo pipefail
+source "$ROOT/lib/common.sh"
+APP_BASE_DIR="$WORK/app"
+state_init stepfail test
+midfail () { false; echo ran-after > "$WORK/after"; }
+step mid midfail
+echo reached > "$WORK/reached"
+STEPEOF
+bash "$WORK/stepfail.sh" > /dev/null 2>&1
+check "a failing step stops the script" equals "$?" 1
+check "the command after the failure did not run" [ ! -e "$WORK/after" ]
+check "the script did not continue" [ ! -e "$WORK/reached" ]
+check "the failed step is not recorded" equals "$(grep -c '^mid$' "$APP_BASE_DIR/migrations/stepfail.test.state")" 0
+
 state_reset
 step first bump one
 check "state_reset lets a step run again" equals "$(wc -l < "$COUNT_FILE")" 3
