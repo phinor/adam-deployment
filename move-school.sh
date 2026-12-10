@@ -276,7 +276,7 @@ FINISH_NEEDED=0
 
 print_state ()
 {
-    local src dst
+    local src dst report line
     if has_step retiring && ! has_step retire; then
         src="CLOSED and being retired: its configuration may already be in configs/retired/. A re-run calls retire again."
     elif has_step retire; then
@@ -295,8 +295,7 @@ print_state ()
     else
         dst="not set up for the school."
     fi
-    {
-        echo ""
+    report=$(
         echo "The move of $DOMAIN stopped."
         echo "  Source ($FROM): $src"
         echo "  This server: $dst"
@@ -306,7 +305,12 @@ print_state ()
         else
             echo "To abandon the move instead: sudo $0 $DOMAIN --from $FROM --abort"
         fi
-    } >&2
+    )
+    printf '\n%s\n' "$report" >&2
+    # Also in the log: after a hang-up, the terminal that showed the report is gone.
+    while IFS= read -r line; do
+        log "$line" > /dev/null
+    done <<< "$report"
 }
 
 on_exit ()

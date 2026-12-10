@@ -536,6 +536,8 @@ check "failed close says the source may be closed" contains "$OUT" "CLOSED"
 check "failed close says the destination is closed" contains "$OUT" "This server"
 check "failed close says how to abort" contains "$OUT" "--abort"
 check "failed close keeps the copied configuration" [ -f "$BASE/configs/config.$DOMAIN.ini" ]
+check "failed close writes the state report to the log too" grep -q "The move of $DOMAIN stopped." "$BASE/migrations/move-school.log"
+check "the logged report names the source's state" grep -q "Source ($FROM): CLOSED" "$BASE/migrations/move-school.log"
 
 # A failing finish on that path is only a warning.
 new_case
