@@ -479,7 +479,7 @@ sender_refused () { [ "$1" -eq 1 ] && ! sender_ran; }
 
 sender --server --sender -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/"
 check "wrapper runs the warm copy's sender" [ $? -eq 0 ]
-check "wrapper passes the arguments to rsync" has_line "$BASE/rsync.log" "rsync --server --sender -lHogDtpre.iLsfxCIvu . $BASE/data/docrep/"
+check "wrapper passes the arguments to rsync, options ended by --" has_line "$BASE/rsync.log" "rsync --server --sender -lHogDtpre.iLsfxCIvu -- . $BASE/data/docrep/"
 sender --server --sender -nlHogDtpre.iLsfxCIvu . "$BASE/data/backup/"
 check "wrapper runs the dry run's sender" sender_ran
 sender --server --sender -e.LsfxCIvu . "$BASE/configs/config.$DOMAIN.ini"
@@ -514,6 +514,21 @@ sender --server --sender -lHogDtpre.iLsfxCIvu .
 check "wrapper refuses a call without a path" sender_refused $?
 sender --server --sender -lHogDtpre.iLsfxCIvu "$BASE/data/docrep/" . "$BASE/data/docrep/"
 check "wrapper refuses a path before the . argument" sender_refused $?
+
+# rsync's server reads options after "." too. A folder planted in a root with an option's name
+# resolves inside the root, so the path check alone would pass it.
+mkdir -p "$BASE/data/docrep/--log-file=$BASE" "$BASE/data/docrep/-e"
+for bad in "--log-file=$BASE/pwned" "--rsh=sh" "-e" "--" "-"; do
+    ( cd "$BASE/data/docrep" && sender --server --sender -lHogDtpre.iLsfxCIvu . "$bad" )
+    check "wrapper refuses the path $bad after ." sender_refused $?
+done
+sender --server --sender -lHogDtpre.iLsfxCIvu . "$BASE/data/docrep/" "--log-file=$BASE/pwned"
+check "wrapper refuses an option among good paths" sender_refused $?
+sender --server --sender -lHogDtpre.iLsfxCIvu . ""
+check "wrapper refuses an empty path" sender_refused $?
+check "the refusal names the path" contains "$BASE/sender.err" "an empty path"
+( cd "$BASE/data/docrep" && sender --server --sender -lHogDtpre.iLsfxCIvu . "-e" )
+check "the refusal says the path would be read as an option" contains "$BASE/sender.err" "read as an option"
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES test(s) failed."

@@ -9,8 +9,11 @@
 #     followed by the e.<capabilities> part, as in -lHogDtpre.iLsfxCIvu) using only letters that
 #     cannot make the sender follow links out of a folder, write anything or read its file list
 #     from elsewhere, or --numeric-ids;
-#   - then comes ".", then one or more paths, each of which, with every link resolved, is one of
-#     the "root=" entries of rsync-sender.conf or lies below one.
+#   - then comes ".", then one or more paths, none starting with "-", each of which, with every
+#     link resolved, is one of the "root=" entries of rsync-sender.conf or lies below one.
+# rsync's server reads options anywhere on its command line, after "." too: a path such as
+# --log-file=/etc/x would be read as an option and write that file as root. So no path may start
+# with "-", and rsync gets "--" before ".", which ends its options whatever follows.
 # rsync-sender.conf also names the rsync to run ("rsync=").
 #
 # Anything else exits 1 without running rsync.
@@ -46,6 +49,10 @@ paths=()
 seen_dot=0
 for arg in "$@"; do
     if [ "$seen_dot" -eq 1 ]; then
+        case "$arg" in
+            -*) refuse "the path $arg starts with \"-\", which rsync would read as an option." ;;
+            "") refuse "an empty path is not allowed." ;;
+        esac
         paths+=("$arg")
         continue
     fi
@@ -92,4 +99,4 @@ for path in "${paths[@]}"; do
     [ "$allowed" -eq 1 ] || refuse "$path is not part of the school being moved."
 done
 
-exec "$RSYNC_BIN" --server --sender ${options[@]+"${options[@]}"} . "${paths[@]}"
+exec "$RSYNC_BIN" --server --sender ${options[@]+"${options[@]}"} -- . "${paths[@]}"
