@@ -52,6 +52,38 @@ To lock a release and prevent the script from updating to newer versions, create
 deployment folder. Note that this file will block deployments indefinitely and the lock will need to be removed manually
 which can be done simply by removing the lock file.
 
+## Restoring a school's backup
+
+```bash
+sudo ./restore-school-backup.sh school.adam.co.za /var/webdata/adam/school/backup/20261216_120420_adam_school.sql
+sudo ./restore-school-backup.sh school.adam.co.za backup.sql.gz --yes    # no question, unless the dump names another database
+```
+
+Run it as root on the server that holds the school's configuration, inside `tmux` or `screen`. It reads the database
+settings from `configs/config.<domain>.ini` (or `config.<first label>.ini`) and checks that it can log in before it
+changes anything. The script:
+
+1. Refuses a `.zip` (ADAM's backup ZIP files are AES-256 encrypted: extract the `.sql` with `7z x` first), a
+   damaged `.gz`, and a dump without `DROP TABLE` statements. ADAM's setup backups have none, so they are not a full
+   restore.
+2. Shows the configuration, database server, user, database, dump, live release and how many tables the dump holds,
+   and asks you to type `yes`. Tables not in the dump keep their current contents: ADAM's normal and quick backups
+   leave out the messaging tables, which only a messaging backup holds.
+   `--yes` skips the question, but not when the dump's header names another database than the configuration does.
+3. Closes the school (maintenance mode), waits for its queue worker, cron run and late requests to finish, and imports
+   the dump. Tables created after the backup was taken stay, because the dump does not name them.
+4. If the dump holds `queue_work`, finishes every queued job it brought back (rows that are `waiting` or
+   `processing`). If it holds `messages`, pauses every unsent message it brought back (`message_sent` `No` or
+   `Processing` becomes `Pause`). Both may already have run after the backup was taken, and would otherwise run a
+   second time. A table the dump does not hold is left alone, because its rows are today's. The script prints how
+   many messages it paused; the school can resume or abort each batch at `/admin/messaging/queue`.
+5. Runs `schema:migrate` (the live release may be newer than the backup), `schema:refresh` (backups leave out
+   triggers) and `schema:status`.
+6. Reopens the school and runs the deep health check. A failed health check is a warning only.
+
+If a step fails, the school stays closed. Fix the cause and run the same command again: it repeats the whole restore,
+which is safe because the dump drops and recreates each of its tables.
+
 ## Moving a school
 
 Two scripts move a school. Move the database first, then the web side. Each script stops at the first failure and says

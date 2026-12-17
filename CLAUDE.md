@@ -15,6 +15,7 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 - **`reset_opcache.sh`** — Dynamically finds the PHP-FPM socket and clears OPcache via cachetool.
 - **`install-composer.sh`** / **`install-wkhtmltopdf.sh`** — Dependency installers with checksum validation.
 - **`move-database.sh`** — Moves one school's local MySQL database to mysql1/mysql3 (run as root on the school's server). Closes the school, copies, verifies row counts, repoints the configuration, runs `schema:refresh`. Resumable by step.
+- **`restore-school-backup.sh`** — Restores an ADAM backup (`.sql` or `.sql.gz`) into a school's database (run as root on the school's server). Closes the school, imports, finishes queued jobs and pauses unsent messages the dump brought back (only when it holds `queue_work` / `messages`), runs `schema:migrate`, `schema:refresh` and `schema:status`, reopens. Not resumable by step: a re-run repeats the whole restore. See "Restoring a school's backup" in README.md.
 - **`move-school.sh`** / **`migrate-source.sh`** — Move a school to another web server. `move-school.sh` runs on the destination; it calls `migrate-source.sh` (the source's half) over SSH with sudo. Resumable by step; `--abort` works until the DNS step. See "Moving a school" in README.md.
 - **`rsync-sender.sh`** — Installed on the source by `migrate-source.sh prepare` as `rsync-sender`: the only rsync the move may run as root there. It allows only sender options and the school's own folders.
 - **`lib/`** — Shared Bash functions: `common.sh` (logging, `deploy.conf` loading, ini helpers, `with_deploy_lock`, `install_into_configs`), `maintenance.sh` (close/open a school, carry locks across releases, find the `deploy.sh` cron runs), `mysql.sh` (connections, TLS, grants, waiting for requests to drain).
@@ -71,6 +72,9 @@ sudo ./serverconfig/new_school.sh
 ./serverconfig/tune.sh report        # dry-run
 sudo ./serverconfig/tune.sh apply    # apply with backups
 sudo ./serverconfig/tune.sh revert   # restore from backups
+
+# Restore a school's backup (see README.md, "Restoring a school's backup")
+sudo ./restore-school-backup.sh <domain> <dump.sql|dump.sql.gz> [--yes]
 
 # Move a school (see README.md, "Moving a school")
 sudo ./move-database.sh <domain> <mysql-server>
