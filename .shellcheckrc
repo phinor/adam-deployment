@@ -1,0 +1,7 @@
+# Follow `source` to files outside the one being checked (lib/).
+external-sources=true
+# A '$' inside single quotes is meant literally throughout: PHP and awk programs, fake commands in the
+# tests, and text written for a later shell.
+disable=SC2016
+# Separate appends to a log file read more clearly in the installers than one grouped redirect.
+disable=SC2129

@@ -1,0 +1,6 @@
+# The nearest .shellcheckrc wins, so this repeats the root one.
+external-sources=true
+disable=SC2016
+# Test folders hold only names the tests make, so listing them with ls is safe; and a test runs a
+# case in a subshell on purpose, to keep its settings from the next case.
+disable=SC2010,SC2012,SC2030,SC2031

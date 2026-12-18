@@ -39,7 +39,7 @@ install_mysql() {
     
     # Only prompt for password during a FRESH install
     echo
-    read -s -p "Enter a password for the NEW 'root2' admin user: " mysqlpw
+    read -r -s -p "Enter a password for the NEW 'root2' admin user: " mysqlpw
     echo
     
     log "Configuring MySQL Users..."

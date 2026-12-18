@@ -234,7 +234,7 @@ close_school ()
 
 copy_data ()
 {
-    local tables gtid="" help
+    local tables help
     local -a table_list dump_options
 
     tables=$(base_tables "$SRC_OPTIONS" "$SRC_NAME") || error_exit "Could not list the source tables."

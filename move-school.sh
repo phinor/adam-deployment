@@ -173,6 +173,8 @@ load_kv ()
         if [ "${line%%=*}" = "warning" ]; then
             WARNINGS+=("${line#*=}")
         else
+            # A name reference: this fills the caller's array.
+            # shellcheck disable=SC2034
             map["${line%%=*}"]="${line#*=}"
         fi
     done < "$file"
@@ -827,7 +829,7 @@ EOF
                 for name in $drop; do
                     if [ "$name" = "$DOMAIN" ]; then
                         echo "$DOMAIN itself cannot be left out." >&2
-                    elif printf '%s\n' "${names[@]}" | grep -qxF -- "$name"; then
+                    elif grep -qxF -- "$name" < <(printf '%s\n' "${names[@]}"); then
                         kept=()
                         for other in "${names[@]}"; do [ "$other" = "$name" ] || kept+=("$other"); done
                         names=("${kept[@]}")
