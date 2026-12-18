@@ -31,13 +31,17 @@ load_lib ()
 main ()
 {
     local lib
-    for lib in config.sh status.sh report.sh configs.sh secrets.sh maintenance.sh release.sh; do
+    for lib in config.sh status.sh report.sh clone.sh configs.sh secrets.sh maintenance.sh release.sh; do
         load_lib "$lib"
     done
 
     # Reads only NAME=value lines, checks the required keys and fills in the optional ones.
     load_config "$SCRIPT_DIR/deploy.conf"
     set_release_paths
+    # A stale clone is reported and never switched; otherwise the next run follows DEPLOY_BRANCH.
+    if check_clone; then
+        follow_deploy_branch
+    fi
     exit_if_manually_locked
     with_deploy_mutex deploy_latest_release
 }

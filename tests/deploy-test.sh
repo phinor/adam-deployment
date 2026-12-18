@@ -66,16 +66,20 @@ cat > "$WORK/bin/php" <<'EOF'
 echo "php $(basename "$(dirname "$(readlink -f "$1")")") ${*:2}" >> "$FAKE_LOG"
 EOF
 
+# sudo: -n -l prints $FAKE_SUDO_RULES; reset_opcache.sh fails when FAKE_OPCACHE_FAILS is set.
 cat > "$WORK/bin/sudo" <<'EOF'
 #!/bin/bash
 echo "sudo $*" >> "$FAKE_LOG"
+if [ "$*" = "-n -l" ]; then printf '%s\n' "${FAKE_SUDO_RULES:-}"; exit 0; fi
+case "$*" in *reset_opcache.sh*) [ -z "${FAKE_OPCACHE_FAILS:-}" ] ;; esac
 EOF
 chmod +x "$WORK/bin/"*
 
 # --- The clone and the server ---
 CLONE="$WORK/clone"
 mkdir -p "$CLONE"
-cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/lib" "$CLONE/"
+cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/reset_opcache.sh" "$ROOT/lib" "$CLONE/"
+cp "$ROOT/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
 BASE="$WORK/base"
 echo "secret-token" > "$WORK/token"
 
@@ -114,6 +118,7 @@ deploy ()
     : > "$WORK/fake.log"
     (cd "$CLONE" && PATH="$WORK/bin:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_API="$WORK/api" \
         FAKE_TARBALLS="$WORK/tarballs" FAKE_REPORTS="$WORK/reports" BUGSNAG_NOTIFY_URL="https://notify.test/" \
+        OPCACHE_SCRIPT_INSTALLED="$WORK/installed-reset_opcache.sh" \
         ./deploy.sh) > "$WORK/out" 2>&1
     RC=$?
 }
@@ -261,6 +266,23 @@ check "carry: exits 0" equals "$RC" 0
 check "carry: secrets.ini carried from live" [ -f "$BASE/releases/hhh8888/secrets.ini" ]
 check "carry: override applied" equals "$(cat "$BASE/releases/hhh8888/includes/site.txt" 2> /dev/null)" "override"
 check "carry: the configuration is still a link" [ -L "$BASE/releases/hhh8888/config.school.test.ini" ]
+
+# --- 12. OPcache reset failing after the switch is a warning; drift is reported in the log ---
+make_release iii9999
+echo "# changed" >> "$WORK/installed-reset_opcache.sh"
+FAKE_OPCACHE_FAILS=1 FAKE_SUDO_RULES="    ($(id -un)) NOPASSWD: $WORK/installed-reset_opcache.sh" deploy
+check "opcache: exits 0" equals "$RC" 0
+check "opcache: warns" contains "$WORK/out" "Warning: OPcache reset failed, continuing..."
+check "opcache: the queue still restarts" contains "$WORK/fake.log" "php iii9999 queue:restart --all-tenants"
+check "opcache: the clean-up still runs" contains "$WORK/out" "Cleaning up old releases..."
+check "drift: the changed copy is named" contains "$WORK/out" "installed-reset_opcache.sh differs from"
+check "drift: the sudoers rule is found" lacks "$WORK/out" "no sudoers rule"
+make_release jjj0000
+cp "$ROOT/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
+FAKE_SUDO_RULES="    (someone-else) NOPASSWD: $WORK/installed-reset_opcache.sh" deploy
+check "drift: a rule for another user is named" contains "$WORK/out" "no sudoers rule lets this user run"
+check "drift: an unchanged copy is not named" lacks "$WORK/out" "differs from"
+check "drift: never fails the run" equals "$RC" 0
 
 echo
 if [ "$FAILS" -gt 0 ]; then

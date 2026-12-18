@@ -41,11 +41,32 @@ rollback therefore keeps the current configuration, and a deployment never loses
   removes it.
 - **Repair the links** in the live release at any time:
   `./sync-configs.sh <APP_BASE_DIR>/configs <APP_BASE_DIR>/live <APP_BASE_DIR>/live`
-- The folder is created owned by the deploy user, group `www-data`, mode `2750`. The files hold database passwords.
+- The folder is created owned by the deploy user, group `FPM_GROUP` (`www-data` unless `deploy.conf` says otherwise),
+  mode `2750`. The files hold database passwords.
 
 ### New GitHub Personal Access Token
 
 If the token expires or is invalidated, create a new one and update the value in `/home/<user>/.github_token`.
+
+### When a deployment fails
+
+A failed run is written to `/var/log/deployment.log`, recorded in `<APP_BASE_DIR>/deploy-status` (time, result,
+release, the step that failed) and reported to BugSnag as `DeploymentFailed`, in ADAM's own project, grouped by the
+step. The same failure for the same release is reported again only after a day. Two more conditions are reported:
+
+- `DeploymentStaleClone`: the clone of these scripts has local changes or is behind `origin`, so the crontab's
+  `git pull` fails and the scripts never update. Fix the clone (`git status`).
+- `DeploymentUnknownBranch`: `DEPLOY_BRANCH` in `deploy.conf` names a branch `origin` does not have.
+
+Set `BUGSNAG_API_KEY=` (empty) in `deploy.conf` to turn reporting off on a server. A deployment also warns, without
+failing, when `/usr/local/bin/reset_opcache.sh` or the sudoers rule no longer match this clone: re-run
+`sudo ./install.sh` to repair them.
+
+### Following another branch (a canary)
+
+`DEPLOY_BRANCH=canary` in `deploy.conf` makes the clone switch to `canary` at the next run, and the run after that
+uses its scripts. Set it back to `main` to stop. It chooses which deployment scripts run, not which ADAM release is
+installed.
 
 ### Locking a release
 
@@ -207,7 +228,7 @@ When the school has run on the new server for a while, run the commands the scri
 ### Tests
 
 ```bash
-for t in tests/*-test.sh; do bash "$t"; done
+tests/run.sh    # as an ordinary user, not root
 ```
 
 Before moving a real school, rehearse on scratch machines with `docs/school-move-rehearsal.md`.

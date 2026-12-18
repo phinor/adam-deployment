@@ -280,7 +280,10 @@ activate_release ()
     php "$LIVE_LINK/adam" cache:clear --all-tenants || echo "Warning: cache:clear failed, continuing..."
 
     echo "Resetting PHP OPcache for the web server..."
-    sudo -u "$FPM_USER" /usr/local/bin/reset_opcache.sh
+    # The release is already live, so a failure here (no PHP-FPM socket, say) must not skip the
+    # queue restart and the clean-up. PHP-FPM picks up the new files when it next restarts.
+    check_drift
+    sudo -u "$FPM_USER" /usr/local/bin/reset_opcache.sh || echo "Warning: OPcache reset failed, continuing..."
 
     echo "Restarting queue workers..."
     php "$LIVE_LINK/adam" queue:restart --all-tenants || echo "Warning: Queue worker restart encountered an error, but continuing deployment..."
