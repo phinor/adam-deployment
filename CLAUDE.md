@@ -82,8 +82,11 @@ sudo ./restore-school-backup.sh <domain> <dump.sql|dump.sql.gz> [--yes]
 sudo ./move-database.sh <domain> <mysql-server>
 sudo ./move-school.sh <domain> --from <user@source>
 
-# Run all tests
-for t in tests/*-test.sh; do bash "$t"; done
+# Run all tests (as an ordinary user, not root)
+tests/run.sh
+
+# Lint, as CI does
+git ls-files -z '*.sh' | xargs -0 shellcheck -x
 
 # Lock/unlock deployments
 touch $APP_BASE_DIR/deploy.lock
@@ -92,9 +95,28 @@ rm $APP_BASE_DIR/deploy.lock
 
 ## Key Technical Details
 
-- All scripts are Bash. No build system or linter. Tests are plain Bash scripts in `tests/`.
+- All scripts are Bash. No build system. Tests are plain Bash scripts in `tests/`, run by `tests/run.sh`.
+- CI (`.github/workflows/ci.yml`) runs `bash -n`, ShellCheck (`.shellcheckrc`, and `tests/.shellcheckrc` for the tests) and
+  `tests/run.sh` on every push and pull request. A change reaches `main` only through a pull request that CI has passed.
 - Deployment uses `flock` for atomic locking (exit code 99 = already running).
 - GitHub API authentication via PAT stored at `$TOKEN_PATH` (file permissions 600).
 - PHP-FPM socket path is discovered dynamically, not hardcoded.
 - `tune.sh` reads ADAM application config files to detect local vs remote database and adjusts MySQL buffer pool allocation accordingly.
 - Timezone default is `Africa/Johannesburg`.
+
+## Contract with ADAM core
+
+These scripts depend on parts of the ADAM release they install. ADAM core (`phinor/adam`) pins the commands in
+`tests/Unit/Support/Cli/DeployContractTest.php` and lists the whole contract in `docs/ai-sibling-repositories.md`.
+
+- Commands: `php adam schema:migrate --all-tenants`, `cache:clear --all-tenants` and `queue:restart --all-tenants` in
+  `deploy.sh`; `php adam schema:status --config=<host>` in `serverconfig/new_school.sh`. The move and restore scripts
+  also run `schema:refresh`, `maintenance:enable`/`maintenance:disable`, `secrets:generate`, `secrets:check`,
+  `docrep:storage-status --json` and `health:check --deep`, each with `--config=<host>`; the test pins only some of
+  these.
+- Files: `adam` at the release root; `includes/current.txt`, which `deploy.sh` writes and ADAM reads as its release;
+  the `.ini` files at the release root (`config.ini`, `config.<host>.ini`, `secrets.ini`).
+
+`deploy.sh` carries on when one of those commands fails, so a mismatch breaks the fleet without stopping a deployment.
+A push to `main` reaches every server within five minutes, and it must work with the release that is live and the one
+it installs. To follow a renamed command, accept both names here first; ADAM renames it afterwards.
