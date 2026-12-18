@@ -201,6 +201,27 @@ make_release eee5555
 deploy
 check "maintenance: the closed school stays closed" [ -f "$BASE/releases/eee5555/.maintenance.school.test" ]
 
+# --- 10. A step that fails part-way (a corrupt archive) stops the run ---
+echo "not a tarball" > "$WORK/tarballs/ggg7777.tar.gz"
+point_latest_at ggg7777
+deploy
+check "corrupt archive: exits non-zero" [ "$RC" -ne 0 ]
+check "corrupt archive: says it failed" contains "$WORK/out" "Deployment FAILED"
+check "corrupt archive: live unchanged" equals "$(live_release)" "eee5555"
+check "corrupt archive: no composer run" lacks "$WORK/fake.log" "composer"
+check "corrupt archive: temporary folder removed" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
+
+# --- 11. secrets.ini is carried, overrides applied, links not copied ---
+echo "google_client_secret = x" > "$BASE/releases/eee5555/secrets.ini"
+mkdir -p "$BASE/override/includes"
+echo "override" > "$BASE/override/includes/site.txt"
+make_release hhh8888
+deploy
+check "carry: exits 0" equals "$RC" 0
+check "carry: secrets.ini carried from live" [ -f "$BASE/releases/hhh8888/secrets.ini" ]
+check "carry: override applied" equals "$(cat "$BASE/releases/hhh8888/includes/site.txt" 2> /dev/null)" "override"
+check "carry: the configuration is still a link" [ -L "$BASE/releases/hhh8888/config.school.test.ini" ]
+
 echo
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS test(s) failed."

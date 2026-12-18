@@ -1,0 +1,267 @@
+#!/bin/bash
+# The steps of a deployment, for deploy.sh. Defines functions only; source it, do not run it. It
+# changes no shell options.
+#
+# The functions share state through globals, set by set_release_paths and fetch_latest_release, and
+# expect errexit and pipefail on (deploy.sh sets them): a failing command ends the deployment.
+# Messages keep the wording deploy.sh has always written, so deployment.log reads as before.
+
+# set_release_paths: the paths below APP_BASE_DIR (from load_config).
+set_release_paths ()
+{
+    RELEASES_DIR="$APP_BASE_DIR/releases"
+    OVERRIDE_DIR="$APP_BASE_DIR/override"
+    # School configuration files (config.ini, config.<host>.ini) live here, outside every release,
+    # and are linked into each release by sync_configs.
+    CONFIGS_DIR="$APP_BASE_DIR/configs"
+    LIVE_LINK="$APP_BASE_DIR/live"
+    CURRENT_VERSION_FILE="$APP_BASE_DIR/current.txt"
+    # Created by an admin to pause all deployments.
+    MANUAL_LOCK_FILE="$APP_BASE_DIR/deploy.lock"
+    # Held with flock while a deployment runs; new_school.sh and the move scripts take it too.
+    AUTO_LOCK_FILE="$APP_BASE_DIR/deploy.mutex"
+    # The GitHub API; the tests point it at a stub.
+    GITHUB_API_URL="${GITHUB_API_URL:-https://api.github.com}"
+}
+
+# exit_if_manually_locked: ends the run, successfully, while deploy.lock exists.
+exit_if_manually_locked ()
+{
+    if [ -f "$MANUAL_LOCK_FILE" ]; then
+        echo "Deployment is MANUALLY locked (found $MANUAL_LOCK_FILE). Aborting."
+        exit 0
+    fi
+}
+
+# with_deploy_mutex <command...>: runs the command in a subshell holding deploy.mutex, and exits
+# with its outcome: 0 when it succeeded, 99 when another run holds the mutex, otherwise the
+# command's exit code.
+with_deploy_mutex ()
+{
+    local rc
+    # Not `( ... ) || rc=$?`: Bash ignores errexit inside the left side of ||, so a failing step
+    # would not stop the deployment. errexit is off only while the subshell's status is taken.
+    set +e
+    (
+        set -e
+        flock -n -E 99 200
+        echo "Automatic lock acquired on $AUTO_LOCK_FILE. Proceeding with deployment."
+        "$@"
+    ) 200> "$AUTO_LOCK_FILE"
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        echo "Deployment finished and automatic lock released."
+        exit 0
+    elif [ "$rc" -eq 99 ]; then
+        echo "Deployment is already in progress (another instance holds lock on $AUTO_LOCK_FILE). Aborting." >&2
+        exit 99
+    fi
+    echo "Deployment FAILED with exit code $rc. Automatic lock released." >&2
+    exit "$rc"
+}
+
+# deploy_latest_release: the whole deployment, run under the mutex.
+deploy_latest_release ()
+{
+    echo "======================================================================"
+    echo "Deployment started at: $(date)"
+    echo "======================================================================"
+
+    read_github_token
+    mkdir -p "$RELEASES_DIR"
+    fetch_latest_release
+
+    local current_hash=""
+    [ -f "$CURRENT_VERSION_FILE" ] && current_hash=$(cat "$CURRENT_VERSION_FILE")
+    if [ "$LATEST_HASH" == "$current_hash" ]; then
+        echo "Application is already up to date (Version: $current_hash)."
+        exit 0
+    fi
+    echo "Target version detected: '$LATEST_HASH'. Current live version is '$current_hash'."
+
+    NEW_RELEASE_PATH="$RELEASES_DIR/$LATEST_HASH"
+    RESOLVED_LIVE_PATH=""
+    if [ -L "$LIVE_LINK" ] && [ -d "$(readlink -f "$LIVE_LINK")" ]; then
+        RESOLVED_LIVE_PATH="$(readlink -f "$LIVE_LINK")"
+    fi
+
+    if [ -d "$NEW_RELEASE_PATH" ]; then
+        echo "Release directory for $LATEST_HASH already exists. Re-using."
+    else
+        build_release
+    fi
+
+    activate_release
+    prune_releases
+    validate_live_link
+    echo "Deployment of version $LATEST_HASH successful!"
+}
+
+# read_github_token: GH_TOKEN from TOKEN_PATH.
+read_github_token ()
+{
+    if [ ! -f "$TOKEN_PATH" ]; then
+        echo "Authentication Error: GitHub token file not found at $TOKEN_PATH"
+        exit 1
+    fi
+    GH_TOKEN=$(cat "$TOKEN_PATH")
+    if [ -z "$GH_TOKEN" ]; then
+        echo "Error: Token file is empty at $TOKEN_PATH" >&2
+        exit 1
+    fi
+}
+
+# fetch_latest_release: LATEST_RELEASE_INFO (the API's JSON), TARBALL_URL and LATEST_HASH (the
+# release's tag, which is the commit's short hash). Whatever /releases/latest names is installed,
+# even an older release: deleting a release on GitHub is how the fleet is rolled back.
+fetch_latest_release ()
+{
+    local api_url="$GITHUB_API_URL/repos/${GITHUB_REPO}/releases/latest"
+
+    echo "Fetching latest release info from GitHub..."
+    LATEST_RELEASE_INFO=$(curl -s -L \
+        -H "Accept: application/vnd.github+json" \
+        -H "Authorization: Bearer $GH_TOKEN" \
+        "$api_url")
+
+    TARBALL_URL=$(echo "$LATEST_RELEASE_INFO" | jq -r '.tarball_url')
+    if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" == "null" ]; then
+        echo "Error: Could not find 'tarball_url' using jq. Aborting."
+        echo "Dumping API response for debugging:" >&2
+        echo "$LATEST_RELEASE_INFO" >&2
+        exit 1
+    fi
+    LATEST_HASH=$(basename "$TARBALL_URL")
+}
+
+# build_release: builds NEW_RELEASE_PATH in a temporary folder and moves it into place. On any
+# failure the temporary folder and archive are removed and live is untouched.
+build_release ()
+{
+    TMP_RELEASE_PATH="$RELEASES_DIR/tmp-$LATEST_HASH-$(date +%s)"
+    TMP_ARCHIVE=""
+    mkdir -p "$TMP_RELEASE_PATH"
+    trap 'echo "Deployment failed. Cleaning up..."; rm -rf "$TMP_RELEASE_PATH"; [ -z "$TMP_ARCHIVE" ] || rm -f "$TMP_ARCHIVE"; exit 1' EXIT SIGHUP SIGINT SIGTERM
+
+    echo "New release detected. Building in temporary directory: $TMP_RELEASE_PATH"
+
+    echo "Downloading release archive from $TARBALL_URL"
+    TMP_ARCHIVE=$(mktemp /tmp/release.XXXXXX.tar.gz)
+    curl -s -L --fail -o "$TMP_ARCHIVE" \
+        -H "Authorization: Bearer $GH_TOKEN" \
+        "$TARBALL_URL"
+
+    # -m sets the files' times to now, so the new release is the newest for ls -t when pruning.
+    tar -xzmf "$TMP_ARCHIVE" -C "$TMP_RELEASE_PATH" --strip-components=1
+    rm "$TMP_ARCHIVE"
+
+    if [ -z "$(ls -A "$TMP_RELEASE_PATH")" ]; then
+        echo "Error: The release directory is empty after extraction. Aborting."
+        exit 1
+    fi
+
+    echo "$LATEST_HASH" > "$TMP_RELEASE_PATH/includes/current.txt"
+
+    carry_release_ini "$RESOLVED_LIVE_PATH" "$TMP_RELEASE_PATH"
+
+    echo "Fetching shared secrets..."
+    echo "$LATEST_RELEASE_INFO" | GH_TOKEN="$GH_TOKEN" REQUIRE_SECRETS="$REQUIRE_SECRETS" fetch_release_secrets "$TMP_RELEASE_PATH"
+
+    echo "Running composer install..."
+    if (cd "$TMP_RELEASE_PATH" && composer install --no-dev --optimize-autoloader --no-progress); then
+        echo "Composer install successful."
+    else
+        echo "Composer install failed. Aborting."
+        exit 1
+    fi
+
+    apply_overrides "$TMP_RELEASE_PATH"
+
+    # After the overrides, so an override cannot replace a link, and before the migrations, which
+    # need every school's configuration.
+    echo "Linking school configuration files from $CONFIGS_DIR..."
+    CONFIGS_GROUP="$FPM_GROUP" sync_configs "$CONFIGS_DIR" "$TMP_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
+
+    echo "Running database migrations for all tenants..."
+    # Against the temporary folder, so a failure leaves the live site untouched.
+    if php "$TMP_RELEASE_PATH/adam" schema:migrate --all-tenants; then
+        echo "Migrations completed successfully."
+    else
+        echo "Error: Database migrations failed! Continuing. This should be reported by ADAM."
+    fi
+
+    echo "Build successful. Moving to final destination."
+    touch "$TMP_RELEASE_PATH"
+    mv "$TMP_RELEASE_PATH" "$NEW_RELEASE_PATH"
+    trap - EXIT SIGHUP SIGINT SIGTERM
+}
+
+# apply_overrides <release-dir>: copies override/ (site-specific files) over the release.
+apply_overrides ()
+{
+    if [ -d "$OVERRIDE_DIR" ] && [ -n "$(ls -A "$OVERRIDE_DIR")" ]; then
+        echo "Override directory found with content. Applying site-specific overrides from $OVERRIDE_DIR..."
+        # '/.' copies the contents, hidden files included; -a keeps permissions and links.
+        cp -a "$OVERRIDE_DIR/." "$1/"
+        echo "Overrides applied successfully."
+    else
+        echo "No override directory found at $OVERRIDE_DIR (or directory is empty). Skipping override step."
+    fi
+}
+
+# activate_release: points live at NEW_RELEASE_PATH and makes the server use it.
+activate_release ()
+{
+    # Link again just before the swap. A re-used release may predate the shared folder, and a
+    # school added during the build must not be missing from the release that goes live.
+    echo "Refreshing school configuration links in $NEW_RELEASE_PATH..."
+    CONFIGS_GROUP="$FPM_GROUP" sync_configs "$CONFIGS_DIR" "$NEW_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
+
+    # Closed schools stay closed: the new release is built from a tarball and holds no locks.
+    echo "Carrying maintenance locks over from the live release..."
+    carry_maintenance_locks "$RESOLVED_LIVE_PATH" "$NEW_RELEASE_PATH"
+
+    echo "Activating release: $LATEST_HASH"
+    ln -sfn "$NEW_RELEASE_PATH" "$LIVE_LINK"
+    echo "$LATEST_HASH" > "$CURRENT_VERSION_FILE"
+
+    echo "Clearing discovery cache for all tenants..."
+    php "$LIVE_LINK/adam" cache:clear --all-tenants || echo "Warning: cache:clear failed, continuing..."
+
+    echo "Resetting PHP OPcache for the web server..."
+    sudo -u "$FPM_USER" /usr/local/bin/reset_opcache.sh
+
+    echo "Restarting queue workers..."
+    php "$LIVE_LINK/adam" queue:restart --all-tenants || echo "Warning: Queue worker restart encountered an error, but continuing deployment..."
+}
+
+# prune_releases: keeps the live release and the KEEP_RELEASES newest others.
+prune_releases ()
+{
+    echo "Cleaning up old releases..."
+    # Release folders are named by commit hash (or tmp-<hash>-<time>), so ls is safe here. grep
+    # finds nothing when the live release is the only one, which is not a failure.
+    # shellcheck disable=SC2010,SC2012
+    ls -1dt "$RELEASES_DIR"/* \
+        | { grep -vF "$NEW_RELEASE_PATH" || true; } \
+        | tail -n +$((KEEP_RELEASES + 1)) \
+        | xargs -r rm -rf
+}
+
+# validate_live_link: fails the run, loudly, if live does not lead to a folder.
+validate_live_link ()
+{
+    echo "Validating live symlink..."
+    if [ -L "$LIVE_LINK" ] && [ -d "$LIVE_LINK" ]; then
+        echo "Live symlink is valid and points to a directory."
+    else
+        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+        echo "CRITICAL ERROR: Live symlink is broken or missing!" >&2
+        echo "The symlink at $LIVE_LINK does not point to a valid directory." >&2
+        echo "The site is likely DOWN. Manual intervention is required." >&2
+        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+        exit 1
+    fi
+}
