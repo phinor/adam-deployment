@@ -16,7 +16,6 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/common.sh"
 # shellcheck disable=SC1091

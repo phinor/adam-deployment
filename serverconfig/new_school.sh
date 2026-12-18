@@ -23,6 +23,7 @@ BASE_APP_DIR="$APP_BASE_DIR/live"
 CONFIGS_DIR="$APP_BASE_DIR/configs"
 DEPLOY_MUTEX="$APP_BASE_DIR/deploy.mutex"
 APACHE_AVAIL_DIR="/etc/apache2/sites-available"
+# shellcheck disable=SC2034 # log () in lib/common.sh writes here
 LOG_FILE="./adam_setup.log"
 
 # --- Shared helpers (colours, log, error_exit, generate_password) ---
@@ -53,7 +54,7 @@ echo "=================================================="
 echo
 
 # 1. School Name
-read -p "Enter the folder name for the school (e.g. stmarys): " raw_school
+read -r -p "Enter the folder name for the school (e.g. stmarys): " raw_school
 school=$(echo "$raw_school" | tr -dc 'a-zA-Z0-9')
 
 if [[ -z "$school" ]]; then
@@ -66,7 +67,7 @@ if [[ -d "$BASE_WEB_DIR/adam/$school" ]]; then
 fi
 
 # 2. Domain Name
-read -p "Enter the full domain name (e.g. school.adam.co.za): " domain
+read -r -p "Enter the full domain name (e.g. school.adam.co.za): " domain
 
 # 2b. Cloudflare custom origin name
 # A school on its own domain (a Cloudflare for SaaS custom hostname) reaches this server through
@@ -76,7 +77,7 @@ read -p "Enter the full domain name (e.g. school.adam.co.za): " domain
 echo
 echo "If '$domain' is a Cloudflare custom hostname, enter the custom origin server set on it in"
 echo "Cloudflare (e.g. saints.school.adam.co.za). Leave blank for an ordinary *.adam.co.za school."
-read -p "Cloudflare custom origin name [none]: " origin_name
+read -r -p "Cloudflare custom origin name [none]: " origin_name
 origin_name=$(echo "$origin_name" | tr -d '[:space:]')
 
 if [[ -n "$origin_name" && "$origin_name" == "$domain" ]]; then
@@ -108,7 +109,7 @@ echo
 echo
 echo "--- Database Configuration ---"
 echo "Is the MySQL server running on THIS server (Local) or a remote server?"
-read -p "Type 'local' or 'remote': " db_type
+read -r -p "Type 'local' or 'remote': " db_type
 
 db_pass=$(generate_password)
 db_name="adam_$school"
@@ -116,10 +117,10 @@ db_user="adam_$school"
 
 if [[ "$db_type" == "remote" ]]; then
     # --- REMOTE PATH ---
-    read -p "Enter Remote DB Hostname/IP: " db_host
+    read -r -p "Enter Remote DB Hostname/IP: " db_host
     
     detected_ip=$(hostname -I | awk '{print $1}')
-    read -p "Enter THIS Web Server's IP (for DB whitelist) [$detected_ip]: " web_server_ip
+    read -r -p "Enter THIS Web Server's IP (for DB whitelist) [$detected_ip]: " web_server_ip
     web_server_ip=${web_server_ip:-$detected_ip}
 
     clear
@@ -136,7 +137,7 @@ if [[ "$db_type" == "remote" ]]; then
     echo "-----------------------------------------------------------------"
     
     while true; do
-        read -p "Press [Enter] once you have run these commands to verify connection..."
+        read -r -p "Press [Enter] once you have run these commands to verify connection..."
         echo "Testing connection to $db_host..."
         
         if test_mysql_connection "$db_host" "$db_user" "$db_pass" "$db_name"; then
@@ -154,7 +155,7 @@ else
     # --- LOCAL PATH ---
     db_host="127.0.0.1"
     echo -n "Enter Local DB Root Password (leave blank if none): "
-    read -s db_admin_pass
+    read -r -s db_admin_pass
     echo
 
     log "Creating local database..."
@@ -307,7 +308,7 @@ if [[ -n "$origin_name" ]]; then
     echo "    Then: SSL = Full"
     echo "Delete the rule once this script has finished."
     echo "-----------------------------------------------------------------"
-    read -p "Press [Enter] once the rule is in place..."
+    read -r -p "Press [Enter] once the rule is in place..."
 fi
 
 log "Running Certbot..."
@@ -334,8 +335,8 @@ $cron_entry" | crontab -u www-data -
 # Run as www-data: ADAM writes caches into the school's temp directory, and files created
 # there by root would be unwritable for the web server afterwards.
 schema_is_current() {
-    sudo -u www-data php "$BASE_APP_DIR/adam" schema:status "--config=$domain" 2>/dev/null \
-        | grep -q "Schema is up to date"
+    grep -q "Schema is up to date" \
+        < <(sudo -u www-data php "$BASE_APP_DIR/adam" schema:status "--config=$domain" 2>/dev/null)
 }
 
 echo
@@ -347,7 +348,7 @@ echo "Cron is installed only once the database is installed and up to date."
 echo "-----------------------------------------------------------------"
 
 while true; do
-    read -p "Press [Enter] once the installer has finished, or type 'skip' to install cron later: " installer_answer
+    read -r -p "Press [Enter] once the installer has finished, or type 'skip' to install cron later: " installer_answer
 
     if [[ "$installer_answer" == "skip" ]]; then
         echo -e "${YELLOW}Cron NOT installed. Once the web installer has finished, add this line to${NC}"

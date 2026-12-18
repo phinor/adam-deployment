@@ -320,8 +320,8 @@ run_move ()
 # wait_for <file> <text>: up to 10 seconds.
 wait_for ()
 {
-    local i
-    for i in $(seq 1 100); do
+    local _
+    for _ in $(seq 1 100); do
         grep -qF -- "$2" "$1" 2> /dev/null && return 0
         sleep 0.1
     done

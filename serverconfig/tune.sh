@@ -40,6 +40,8 @@ TOTAL_RAM_GB=$(echo "scale=1; $TOTAL_RAM_MB / 1024" | bc)
 TOTAL_CPUS=$(nproc)
 
 # Detect PHP Memory Usage
+# ps, not pgrep: the resident size of each process is wanted, not its id.
+# shellcheck disable=SC2009
 CALCULATED_PHP_AVG=$(ps -eo rss,cmd | grep "[p]hp-fpm" | awk '{sum+=$1} END {if (NR>0) print int(sum/NR/1024); else print 0}')
 
 # Enforce a 60MB minimum safety floor for calculations
@@ -118,6 +120,7 @@ PHP_MAX_SPARE=$(echo "($PHP_MAX_CHILDREN / 3) + 1" | bc)
 [ "$PHP_MIN_SPARE" -lt "1" ] && PHP_MIN_SPARE=1
 [ "$PHP_MAX_SPARE" -lt "2" ] && PHP_MAX_SPARE=2
 
+# shellcheck disable=SC2034 # not applied yet
 PHP_MEMORY_LIMIT="256M"
 PHP_OPCACHE_MEM=256
 
@@ -125,10 +128,11 @@ PHP_OPCACHE_MEM=256
 # UPDATED: Lowered to 100 to match MySQL Connection Limit closer
 APACHE_MAX_WORKERS=100
 APACHE_THREADS_CHILD=25
+# shellcheck disable=SC2034 # not applied yet
 APACHE_MAX_CONN_CHILD=1000
 
 # --- File Path Detection ---
-PHP_FPM_SERVICE=$(systemctl list-units --type=service --state=running *php*fpm*.service | grep -o 'php[0-9]\.[0-9]-fpm\.service' | sort -V | tail -n 1)
+PHP_FPM_SERVICE=$(systemctl list-units --type=service --state=running '*php*fpm*.service' | grep -o 'php[0-9]\.[0-9]-fpm\.service' | sort -V | tail -n 1)
 
 if [[ -n "$PHP_FPM_SERVICE" ]]; then
     PHP_VER=$(echo "$PHP_FPM_SERVICE" | sed -e 's/php//' -e 's/-fpm.service//')
@@ -184,6 +188,7 @@ if [ "$MODE" == "report" ]; then
 
     echo -e "${CYAN}--- LAMP Stack Tuning Report (Stability Edition) ---${NC}"
     echo -e "Resources: ${YELLOW}${TOTAL_RAM_GB}GB RAM${NC} | ${YELLOW}${TOTAL_CPUS} CPU Cores${NC}"
+    echo -e "Database:  ${DETECTION_MSG}"
     
     # Swap Check for Report
     SWAP_CHECK=$(free -m | grep Swap | awk '{print $2}')

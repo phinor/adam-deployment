@@ -5,10 +5,9 @@
 COMMON_LIB_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 
 # --- Formatting ---
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+# Not every script that sources this file uses every colour.
+# shellcheck disable=SC2034
+RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' NC='\033[0m'
 
 # migrate_dir: creates and prints the folder for the move scripts' logs, state and kept copies.
 # Run as root it is /var/log/adam-migrate, owned by root and 0700: those scripts write there as
@@ -94,6 +93,7 @@ load_deploy_conf ()
         APP_BASE_DIR=$(source "$conf" > /dev/null 2>&1; echo "${APP_BASE_DIR:-}")
     fi
     APP_BASE_DIR="${APP_BASE_DIR:-/var/www/adam}"
+    # shellcheck disable=SC2034 # read by the scripts that source this file
     CONFIGS_DIR="$APP_BASE_DIR/configs"
     LIVE_DIR="$APP_BASE_DIR/live"
     DEPLOY_MUTEX="$APP_BASE_DIR/deploy.mutex"

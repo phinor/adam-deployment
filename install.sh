@@ -8,7 +8,7 @@ set -e
 info() { echo -e "\033[34m[INFO]\033[0m $1"; }
 success() { echo -e "\033[32m[SUCCESS]\033[0m $1"; }
 error() { echo -e "\033[31m[ERROR]\033[0m $1"; } >&2
-prompt() { read -p "$(echo -e "\033[33m[PROMPT]\033[0m $1: ")"; }
+prompt() { read -r -p "$(echo -e "\033[33m[PROMPT]\033[0m $1: ")"; }
 
 # --- 1. Check for Root and Gather Information ---
 if [ "$EUID" -ne 0 ]; then
@@ -56,7 +56,7 @@ chmod +x "$DEPLOY_DIR/deploy.sh"
 chmod +x "$DEPLOY_DIR/reset_opcache.sh"
 
 info "Creating deploy directory and setting ownership"
-mkdir -p $APP_BASE_DIR
+mkdir -p "$APP_BASE_DIR"
 chown -R "$DEPLOY_USER:$DEPLOY_USER" "$APP_BASE_DIR"
 
 info "Setting ownership on script files"

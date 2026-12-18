@@ -267,7 +267,7 @@ echo "victim" > "$WORK/victim2"
 ln -s "$WORK/victim2" "$DEST_DIR/config.x.ini"
 install_into_configs "$WORK/staged" "$DEST_DIR/config.x.ini" "$(id -un)" "$(id -gn)" 0640
 check "install_into_configs exits 0" equals "$?" 0
-check "install_into_configs replaces a link with a file" [ -f "$DEST_DIR/config.x.ini" ] && [ ! -L "$DEST_DIR/config.x.ini" ]
+if [ -f "$DEST_DIR/config.x.ini" ] && [ ! -L "$DEST_DIR/config.x.ini" ]; then pass "install_into_configs replaces a link with a file"; else fail "install_into_configs replaces a link with a file"; fi
 check "install_into_configs does not write through the link" equals "$(cat "$WORK/victim2")" "victim"
 check "install_into_configs writes the content" equals "$(cat "$DEST_DIR/config.x.ini")" "new"
 check "install_into_configs sets the mode" equals "$(stat -c %a "$DEST_DIR/config.x.ini")" 640

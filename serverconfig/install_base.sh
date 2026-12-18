@@ -24,10 +24,10 @@ echo "=========================="
 check_root
 
 # 1. Gather Input
-read -p "Enter new sudo username (e.g., adamadmin): " username
-read -p "Enter public SSH key string (ssh-rsa ...): " sshpublic
-read -p "Enter custom SSH port [e.g. 2222]: " sshport
-read -p "Disable password login for SSH? (Keys only) [y/N]: " ssh_keys_only
+read -r -p "Enter new sudo username (e.g., adamadmin): " username
+read -r -p "Enter public SSH key string (ssh-rsa ...): " sshpublic
+read -r -p "Enter custom SSH port [e.g. 2222]: " sshport
+read -r -p "Disable password login for SSH? (Keys only) [y/N]: " ssh_keys_only
 echo
 
 log "Starting Base Installation..."

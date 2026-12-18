@@ -1,0 +1,45 @@
+name: CI
+
+# Every push to main reaches every server within five minutes, so main takes only changes that pass this.
+on:
+  push:
+    branches: [main, canary]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No CRLF line endings in scripts
+        run: |
+          if git ls-files -z '*.sh' | xargs -0 grep -l $'\r'; then
+            echo "These scripts have CRLF line endings, which Bash cannot run." >&2
+            exit 1
+          fi
+
+      - name: Syntax
+        run: git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+
+      # Pinned: versions differ in what they report, and the runner's own copy changes with the image.
+      - name: Install ShellCheck
+        run: pip install --user shellcheck-py==0.12.0.1
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          git ls-files -z '*.sh' | xargs -0 shellcheck -x
+
+      - name: Tools the tests use
+        run: |
+          for tool in my_print_defaults rsync php flock; do
+            command -v "$tool" || { echo "$tool is missing on the runner" >&2; exit 1; }
+          done
+
+      - name: Tests
+        run: tests/run.sh
