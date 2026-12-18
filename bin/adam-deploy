@@ -30,7 +30,7 @@ COMMANDS=(
     "status;;Show the live release, the latest on GitHub, the last run and anything that needs attention"
     "lock;<reason>;Pause deployments on this server, recording why and who"
     "unlock;;Resume deployments, saying whose lock it was"
-    "deploy;;Run deploy.sh now, in the foreground"
+    "deploy;;Check for a release and deploy it now, in the foreground, even during a back-off"
     "rollback;[<release>] [--yes];Go back to the previous kept release (or the one named), then lock deployments"
     "sync-configs;;Repair the school configuration links in the live release"
     "branch;[<name>];Show DEPLOY_BRANCH, or set it (the clone follows it from the next run)"
@@ -153,7 +153,8 @@ cmd_unlock ()
 cmd_deploy ()
 {
     as_deploy_user
-    exec "$CLONE_DIR/deploy.sh"
+    # One check, now, even if a failed release is waiting out its back-off.
+    DEPLOY_NOW=1 DEPLOY_CHECKS_PER_RUN=1 exec "$CLONE_DIR/deploy.sh"
 }
 
 cmd_rollback ()

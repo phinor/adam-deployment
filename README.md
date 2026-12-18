@@ -67,7 +67,9 @@ If the token expires or is invalidated, create a new one and update the value in
 
 A failed run is written to `/var/log/deployment.log`, recorded in `<APP_BASE_DIR>/deploy-status` (time, result,
 release, the step that failed) and reported to BugSnag as `DeploymentFailed`, in ADAM's own project, grouped by the
-step. The same failure for the same release is reported again only after a day. Two more conditions are reported:
+step. The same failure for the same release is reported again only after a day, and the release is tried again
+after 5, 10 and 20 minutes, then every hour; a new release, or `adam-deploy deploy`, tries at once. Two more
+conditions are reported:
 
 - `DeploymentStaleClone`: the clone of these scripts has local changes or is behind `origin`, so the crontab's
   `git pull` fails and the scripts never update. Fix the clone (`git status`).

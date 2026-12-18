@@ -28,27 +28,45 @@ mkdir -p "$WORK/bin" "$WORK/api" "$WORK/tarballs" "$WORK/reports"
 # from $WORK/tarballs/<tag>.tar.gz, or fails like curl --fail on a 404.
 cat > "$WORK/bin/curl" <<'EOF'
 #!/bin/bash
-out="" url=""
+# The API answers with an ETag (the body's checksum) and 304 to a matching If-None-Match.
+out="" url="" headers="" format="" match=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift 2 ;;
-        -H) shift 2 ;;
+        -D) headers="$2"; shift 2 ;;
+        -w) format="$2"; shift 2 ;;
+        -H) case "$2" in If-None-Match:*) match="${2#If-None-Match: }" ;; esac; shift 2 ;;
         -*) shift ;;
         *) url="$1"; shift ;;
     esac
 done
-echo "curl $url" >> "$FAKE_LOG"
+echo "curl $url${match:+ if-none-match}" >> "$FAKE_LOG"
 case "$url" in
     https://notify.test*)
         [ -z "${FAKE_NOTIFY_FAILS:-}" ] || exit 7
         cat > "$FAKE_REPORTS/$(date +%s%N).json"
         exit 0 ;;
-    */releases/latest) body="$FAKE_API/latest.json" ;;
+    */releases/latest)
+        if [ -n "${FAKE_API_STATUS:-}" ]; then
+            echo '{"message":"Server Error"}' > "${out:-/dev/stdout}"
+            [ -z "$format" ] || printf '%s' "$FAKE_API_STATUS"
+            exit 0
+        fi
+        etag="\"$(md5sum < "$FAKE_API/latest.json" | cut -c1-16)\""
+        [ -z "$headers" ] || printf 'HTTP/2 200\r\netag: %s\r\n\r\n' "$etag" > "$headers"
+        if [ -n "$match" ] && [ "$match" = "$etag" ]; then
+            echo "304" >> "$FAKE_LOG"
+            : > "${out:-/dev/null}"
+            [ -z "$format" ] || printf '304'
+            exit 0
+        fi
+        body="$FAKE_API/latest.json" ;;
     */tarball/*) body="$FAKE_TARBALLS/${url##*/}.tar.gz" ;;
     *) exit 22 ;;
 esac
 [ -f "$body" ] || exit 22
 if [ -n "$out" ]; then cp "$body" "$out"; else cat "$body"; fi
+[ -z "$format" ] || printf '200'
 EOF
 
 cat > "$WORK/bin/composer" <<'EOF'
@@ -119,6 +137,7 @@ deploy ()
     (cd "$CLONE" && PATH="$WORK/bin:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_API="$WORK/api" \
         FAKE_TARBALLS="$WORK/tarballs" FAKE_REPORTS="$WORK/reports" BUGSNAG_NOTIFY_URL="https://notify.test/" \
         OPCACHE_SCRIPT_INSTALLED="$WORK/installed-reset_opcache.sh" \
+        DEPLOY_CHECKS_PER_RUN="${CHECKS:-1}" DEPLOY_CHECK_INTERVAL="${INTERVAL:-0}" \
         ./deploy.sh) > "$WORK/out" 2>&1
     RC=$?
 }
@@ -165,7 +184,10 @@ check "first: nothing reported" equals "$(reports)" 0
 # --- 2. Nothing new ---
 deploy
 check "unchanged: exits 0" equals "$RC" 0
-check "unchanged: says so" contains "$WORK/out" "Application is already up to date (Version: aaa1111)."
+check "unchanged: writes nothing to the log" equals "$(cat "$WORK/out")" ""
+check "unchanged: asks with the ETag" contains "$WORK/fake.log" "if-none-match"
+check "unchanged: GitHub answers 304" contains "$WORK/fake.log" "304"
+check "unchanged: the check is recorded" [ -n "$(status last_check)" ]
 check "unchanged: downloads nothing" lacks "$WORK/fake.log" "tarball"
 check "unchanged: runs no ADAM command" lacks "$WORK/fake.log" "php "
 check "unchanged: status says current" equals "$(status result)" "current"
@@ -190,22 +212,35 @@ check "report: carries the output" grep -q "could not be resolved" <<< "$(jq -r 
 check "report: no token in it" lacks "$REPORT" "ghp_abcdefghij"
 check "report: says it reported" contains "$WORK/out" "Reported to BugSnag"
 
-FAKE_COMPOSER_FAILS=1 deploy
+# Back-off: the failed release waits 5 minutes, quietly, even though GitHub answers 304.
+deploy
+check "back-off: exits 0" equals "$RC" 0
+check "back-off: no build" lacks "$WORK/fake.log" "composer"
+check "back-off: nothing in the log" equals "$(cat "$WORK/out")" ""
+DEPLOY_NOW=1 FAKE_COMPOSER_FAILS=1 deploy
+check "DEPLOY_NOW: tries at once" contains "$WORK/fake.log" "composer"
 check "same failure again: not reported again" equals "$(reports)" 1
 check "same failure again: still fails" [ "$RC" -ne 0 ]
+check "same failure again: counted" equals "$(status failures)" 2
 
 # The report window: a failure reported over a day ago is reported again.
 sed -i 's/^reported_at=.*/reported_at=1/' "$BASE/deploy-status"
-FAKE_NOTIFY_FAILS=1 FAKE_COMPOSER_FAILS=1 deploy
+DEPLOY_NOW=1 FAKE_NOTIFY_FAILS=1 FAKE_COMPOSER_FAILS=1 deploy
 check "unreachable BugSnag: says so" contains "$WORK/out" "could not report this failure"
 check "unreachable BugSnag: exit code unchanged" equals "$RC" 1
-FAKE_COMPOSER_FAILS=1 deploy
+DEPLOY_NOW=1 FAKE_COMPOSER_FAILS=1 deploy
 check "a day later: reported again" equals "$(reports)" 2
+check "four failures: the back-off is an hour" equals "$(status failures)" 4
+sed -i 's/^failed_at=.*/failed_at='"$(($(date +%s) - 30 * 60))"'/' "$BASE/deploy-status"
+deploy
+check "four failures, 30 minutes on: still waiting" lacks "$WORK/fake.log" "composer"
 
-# --- 4. The next run retries it ---
+# --- 4. A later run retries it once the back-off is over ---
+sed -i 's/^failed_at=.*/failed_at=1/' "$BASE/deploy-status"
 deploy
 check "retry: exits 0" equals "$RC" 0
 check "retry: live is the new release" equals "$(live_release)" "bbb2222"
+check "retry: the failure count is cleared" equals "$(status failures)" ""
 
 # --- 5. Manual lock ---
 make_release ccc3333
@@ -365,6 +400,27 @@ cli frobnicate
 check "an unknown command: exits 1" equals "$RC" 1
 cli help
 check "help lists school:restore" contains "$WORK/out" "school:restore"
+
+# --- 14. Several checks a run ---
+make_release lll2222
+# The release appears while the run is waiting between checks.
+point_latest_at "$(live_release)"
+( sleep 1; point_latest_at lll2222 ) &
+CHECKS=3 INTERVAL=2 deploy
+wait
+check "checks: a release that appears mid-run is deployed" equals "$(live_release)" "lll2222"
+check "checks: stops once deployed" equals "$(grep -c 'releases/latest' "$WORK/fake.log")" 2
+START=$(date +%s)
+CHECKS=3 INTERVAL=1 deploy
+check "checks: nothing new, all three asked" equals "$(grep -c 'releases/latest' "$WORK/fake.log")" 3
+check "checks: a minute apart (here a second)" [ $(($(date +%s) - START)) -ge 2 ]
+check "checks: quiet" equals "$(cat "$WORK/out")" ""
+
+# --- 15. GitHub answering an error fails the check ---
+FAKE_API_STATUS=502 deploy
+check "API error: exits non-zero" [ "$RC" -ne 0 ]
+check "API error: names the status" contains "$WORK/out" "HTTP 502"
+check "API error: live unchanged" equals "$(live_release)" "lll2222"
 
 echo
 if [ "$FAILS" -gt 0 ]; then
