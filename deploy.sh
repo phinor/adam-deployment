@@ -234,11 +234,12 @@ fi
     # List all, sort by time (newest first)
     # Filter out the one that is currently live (just in case)
     # Keep the top N releases (by adding 1 to KEEP_RELEASES)
+    # (grep finds nothing when the live release is the only one, which is not a failure)
     # Delete the rest
     # Release folders are named by commit hash (or tmp-<hash>-<time>), so ls is safe here.
     # shellcheck disable=SC2010
     ls -1dt "$RELEASES_DIR"/* \
-        | grep -vF "$NEW_RELEASE_PATH" \
+        | { grep -vF "$NEW_RELEASE_PATH" || true; } \
         | tail -n +$((KEEP_RELEASES + 1)) \
         | xargs -r rm -rf
 
