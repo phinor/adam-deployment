@@ -1,0 +1,241 @@
+#!/bin/bash
+# adam-deploy: the operator's command for this server's ADAM deployment.
+#
+#   adam-deploy <command> [arguments]
+#   adam-deploy help
+#   adam-deploy <command> --help
+#
+# Every command reads deploy.conf beside the clone. Commands that change the deployment run as the
+# deploy user (the owner of the clone), never as root; school:restore and tune apply run as root.
+
+set -euo pipefail
+
+CLONE_DIR=$(readlink -f "$(dirname "$(readlink -f "$0")")/..")
+# lib/release.sh and lib/clone.sh call this SCRIPT_DIR, after deploy.sh's.
+# shellcheck disable=SC2034
+SCRIPT_DIR="$CLONE_DIR"
+# Set to 1 once every release carries a secrets.ini asset (as in deploy.sh).
+# shellcheck disable=SC2034
+REQUIRE_SECRETS=0
+
+for lib in config.sh status.sh report.sh clone.sh configs.sh secrets.sh maintenance.sh release.sh; do
+    # shellcheck source=/dev/null
+    source "$CLONE_DIR/lib/$lib"
+done
+
+die () { echo "adam-deploy: $1" >&2; exit 1; }
+
+# The commands, in the order help lists them: name;arguments;summary.
+COMMANDS=(
+    "status;;Show the live release, the latest on GitHub, the last run and anything that needs attention"
+    "lock;<reason>;Pause deployments on this server, recording why and who"
+    "unlock;;Resume deployments, saying whose lock it was"
+    "deploy;;Run deploy.sh now, in the foreground"
+    "rollback;[<release>] [--yes];Go back to the previous kept release (or the one named), then lock deployments"
+    "sync-configs;;Repair the school configuration links in the live release"
+    "branch;[<name>];Show DEPLOY_BRANCH, or set it (the clone follows it from the next run)"
+    "tune;[report|apply|revert];Size MySQL, PHP-FPM and Apache for this server (tools/tune.sh)"
+    "school:restore;<domain> <dump.sql|dump.sql.gz> [--yes];Restore a backup into one school, with only that school closed"
+)
+
+help_all ()
+{
+    local entry name args summary
+    echo "Usage: adam-deploy <command> [arguments]"
+    echo
+    echo "Commands:"
+    for entry in "${COMMANDS[@]}"; do
+        IFS=';' read -r name args summary <<< "$entry"
+        printf '  %-16s %s\n' "$name" "$summary"
+    done
+    echo
+    echo "adam-deploy <command> --help shows one command's arguments."
+}
+
+# help_one <command>
+help_one ()
+{
+    local entry name args summary
+    for entry in "${COMMANDS[@]}"; do
+        IFS=';' read -r name args summary <<< "$entry"
+        if [ "$name" = "$1" ]; then
+            echo "Usage: adam-deploy $name${args:+ $args}"
+            echo
+            echo "$summary."
+            return 0
+        fi
+    done
+    return 1
+}
+
+# as_deploy_user: refuses root, which would leave root-owned files where deploy.sh writes.
+as_deploy_user ()
+{
+    [ "$(id -u)" -ne 0 ] || die "run this as the deploy user ($(stat -c %U "$CLONE_DIR")), not as root."
+}
+
+load ()
+{
+    load_config "$CLONE_DIR/deploy.conf"
+    set_release_paths
+}
+
+# --- Commands ---
+
+cmd_status ()
+{
+    local live latest="" token problem lock
+    load
+    live=$(cat "$CURRENT_VERSION_FILE" 2> /dev/null || echo "none")
+    echo "Live release:     $live ($(readlink -f "$LIVE_LINK" 2> /dev/null || echo "no live link"))"
+
+    if token=$(cat "$TOKEN_PATH" 2> /dev/null) && [ -n "$token" ]; then
+        latest=$(curl -s --max-time 10 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $token" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPO/releases/latest" | jq -r '.tarball_url // empty' 2> /dev/null || true)
+        latest=${latest##*/}
+    fi
+    echo "Latest on GitHub: ${latest:-unknown (GitHub could not be asked)}"
+
+    if [ -f "$(status_file)" ]; then
+        local when
+        when=$(status_get last_run)
+        [ -z "$when" ] || when=$(date -d "@$when" '+%Y-%m-%d %H:%M:%S')
+        echo "Last run:         ${when:-unknown}: $(status_get result) $(status_get release)"
+        if [ "$(status_get result)" = "failed" ]; then
+            echo "                  failed in step '$(status_get step)' (exit code $(status_get exit_code))"
+        fi
+    else
+        echo "Last run:         not recorded yet"
+    fi
+
+    if [ -f "$MANUAL_LOCK_FILE" ]; then
+        lock=$(tr '\n' ' ' < "$MANUAL_LOCK_FILE")
+        echo "Deployments:      LOCKED ${lock:-(no reason recorded)}"
+    else
+        echo "Deployments:      running"
+    fi
+    echo "Scripts branch:   $DEPLOY_BRANCH"
+    echo "Releases kept:    $(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d ! -name 'tmp-*' -printf '%f ' 2> /dev/null)"
+
+    if is_git_clone; then
+        problem=$(clone_problem)
+        [ -z "$problem" ] || echo "Warning: these scripts are stale: $problem."
+    fi
+    check_drift
+}
+
+cmd_lock ()
+{
+    [ $# -ge 1 ] || die "say why: adam-deploy lock <reason>"
+    as_deploy_user
+    load
+    if [ -f "$MANUAL_LOCK_FILE" ]; then
+        echo "Already locked: $(tr '\n' ' ' < "$MANUAL_LOCK_FILE")"
+        return 0
+    fi
+    printf 'reason=%s\nuser=%s\ntime=%s\n' "$*" "${SUDO_USER:-$(id -un)}" "$(date '+%Y-%m-%d %H:%M:%S')" > "$MANUAL_LOCK_FILE"
+    echo "Deployments are locked. adam-deploy unlock resumes them."
+}
+
+cmd_unlock ()
+{
+    as_deploy_user
+    load
+    if [ ! -f "$MANUAL_LOCK_FILE" ]; then
+        echo "Deployments are not locked."
+        return 0
+    fi
+    echo "Removing the lock: $(tr '\n' ' ' < "$MANUAL_LOCK_FILE")"
+    rm -f "$MANUAL_LOCK_FILE"
+    echo "Deployments resume at the next run (adam-deploy deploy runs one now)."
+}
+
+cmd_deploy ()
+{
+    as_deploy_user
+    exec "$CLONE_DIR/deploy.sh"
+}
+
+cmd_rollback ()
+{
+    local target="" yes=0 answer
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1 ;;
+            -*) die "unknown option $1" ;;
+            *) target="$1" ;;
+        esac
+        shift
+    done
+    as_deploy_user
+    load
+    [ -n "$target" ] || target=$(previous_release)
+    [ -n "$target" ] || die "no other release is kept in $RELEASES_DIR."
+    [[ "$target" =~ ^[A-Za-z0-9._-]+$ ]] || die "not a release name: $target"
+    [ -d "$RELEASES_DIR/$target" ] || die "$target is not kept in $RELEASES_DIR."
+    [ "$target" != "$(basename "$(readlink -f "$LIVE_LINK")")" ] || die "$target is already live."
+
+    echo "This makes $target live in place of $(cat "$CURRENT_VERSION_FILE" 2> /dev/null || echo "the live release")."
+    echo "Code only: migrations the newer release applied stay applied. Deployments are then locked."
+    if [ "$yes" -ne 1 ]; then
+        read -r -p "Roll back? [y/N] " answer || answer=""
+        [[ "$answer" =~ ^[Yy] ]] || { echo "Nothing changed."; return 0; }
+    fi
+    exec 200> "$AUTO_LOCK_FILE"
+    flock -w 900 200 || die "a deployment still holds $AUTO_LOCK_FILE after 15 minutes."
+    rollback_to "$target"
+}
+
+cmd_sync_configs ()
+{
+    as_deploy_user
+    load
+    exec 200> "$AUTO_LOCK_FILE"
+    flock -w 900 200 || die "a deployment still holds $AUTO_LOCK_FILE after 15 minutes."
+    CONFIGS_GROUP="$FPM_GROUP" sync_configs "$CONFIGS_DIR" "$LIVE_LINK" "$LIVE_LINK"
+}
+
+cmd_branch ()
+{
+    local conf="$CLONE_DIR/deploy.conf" tmp
+    load
+    if [ $# -eq 0 ]; then
+        echo "$DEPLOY_BRANCH"
+        return 0
+    fi
+    as_deploy_user
+    git check-ref-format --branch "$1" > /dev/null 2>&1 || die "not a branch name: $1"
+    tmp="$conf.tmp.$$"
+    { grep -v '^DEPLOY_BRANCH=' "$conf" || true; printf 'DEPLOY_BRANCH="%s"\n' "$1"; } > "$tmp"
+    chmod --reference="$conf" "$tmp"
+    mv -f "$tmp" "$conf"
+    echo "DEPLOY_BRANCH is now $1. The next run switches this clone to it; the run after uses its scripts."
+}
+
+cmd_tune ()
+{
+    exec "$CLONE_DIR/tools/tune.sh" "$@"
+}
+
+cmd_school_restore ()
+{
+    exec "$CLONE_DIR/restore-school-backup.sh" "$@"
+}
+
+main ()
+{
+    local command="${1:-help}" fn
+    shift || true
+    case "$command" in
+        help | -h | --help) help_all; return 0 ;;
+    esac
+    if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+        help_one "$command" || die "no such command: $command (adam-deploy help lists them)"
+        return 0
+    fi
+    help_one "$command" > /dev/null || die "no such command: $command (adam-deploy help lists them)"
+    fn="cmd_${command//[:-]/_}"
+    "$fn" "$@"
+}
+
+main "$@"

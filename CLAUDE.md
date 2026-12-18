@@ -10,6 +10,7 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 
 - **`deploy.sh`** — Main deployment orchestrator (cron-driven). Loads `lib/`, then `main "$@"` as its last line (git pull may replace the file under a running process). The steps are in `lib/release.sh`: fetch latest GitHub release, download tarball, `composer install`, atomic symlink swap, OPcache reset, prune. Before the lock check it warns about (and reports) a stale clone and follows `DEPLOY_BRANCH`. Each run is recorded in `$APP_BASE_DIR/deploy-status`; a failure is reported to BugSnag once a day per step and release. Exit codes: 0 deployed/current/manually locked, 99 another run holds `deploy.mutex`, otherwise the failing step's.
 - **`provision/04-deploy-agent.sh`** (was `install.sh`) — Sets up the deployment agent: `deploy.conf`, the token (asked without echo), jq, cachetool (pinned version and SHA-256), `/usr/local/bin/reset_opcache.sh`, the sudoers rule, the log and its rotation, the cron line. Idempotent: re-running it is the repair for drift. It never chowns under `APP_BASE_DIR` (configs/ has the web server's group).
+- **`bin/adam-deploy`** — The operator's command: `status`, `lock`, `unlock`, `deploy`, `rollback`, `sync-configs`, `branch`, `tune`, `school:restore`. Commands are `noun:verb` when they act on something; each has a line in `COMMANDS` (help) and a `cmd_<name>` function (`:` and `-` become `_`). It refuses root except where the command needs it (`school:restore`, `tune apply`). Tested in `tests/deploy-test.sh`.
 - **`deploy.conf`** / **`deploy.dist.conf`** — Runtime config (gitignored) and its template. Key vars: `GITHUB_REPO`, `TOKEN_PATH`, `APP_BASE_DIR`, `KEEP_RELEASES`, `FPM_USER`. Optional, each defaulting to the value the scripts used before it existed: `WEB_DATA_DIR`, `FPM_GROUP`, `DEPLOY_LOG_FILE`, `DEPLOY_BRANCH`, `BUGSNAG_API_KEY` (see `lib/config.sh`). A script reads a path or user name from here, never writes it in again.
 - **`sync-configs.sh`** — Keeps school configuration files (`config.ini`, `config.<host>.ini`) in `$APP_BASE_DIR/configs` and links them into a release. Collects ordinary files from the live release first (they are newer than the shared copy), and removes links whose file has gone. Safe to re-run; also the repair command for `live`.
 - **`fetch-secrets.sh`** — Called by `deploy.sh` with the release JSON on stdin: downloads the release's `secrets.ini` asset (Google, Entra and Slack secrets shared by every school) into the new release, validates it, and replaces the copy carried from the live release. A failed download or a bad file aborts the deploy. A release with no asset keeps the carried file; with `REQUIRE_SECRETS=1` (set in `deploy.sh`) and nothing carried, the deploy aborts. Never prints a value. Plan: `docs/superpowers/plans/2026-11-07-shared-secrets-rotation.md` in phinor/adam.
@@ -63,8 +64,15 @@ deploy.lock    → touch to pause deployments
 ## Common Commands
 
 ```bash
-# Manual deployment
-./deploy.sh
+# The operator's command (linked as /usr/local/bin/adam-deploy by provision/04-deploy-agent.sh)
+adam-deploy help
+adam-deploy status
+adam-deploy lock <reason> / adam-deploy unlock
+adam-deploy deploy                  # deploy.sh now, in the foreground
+adam-deploy rollback [<release>]    # then locks deployments
+adam-deploy sync-configs            # repair the links in live
+adam-deploy branch [<name>]         # DEPLOY_BRANCH
+sudo adam-deploy school:restore <domain> <dump.sql|dump.sql.gz> [--yes]
 
 # Server setup (run as root, in order)
 sudo provision/01-base.sh
@@ -91,11 +99,8 @@ sudo ./move-school.sh <domain> --from <user@source>
 tests/run.sh
 
 # Lint, as CI does
-git ls-files -z '*.sh' | xargs -0 shellcheck -x   # ShellCheck 0.12 (pip install shellcheck-py), as CI
+git ls-files -z '*.sh' 'bin/*' | xargs -0 shellcheck -x   # ShellCheck 0.12 (pip install shellcheck-py), as CI
 
-# Lock/unlock deployments
-touch $APP_BASE_DIR/deploy.lock
-rm $APP_BASE_DIR/deploy.lock
 ```
 
 ## Key Technical Details
