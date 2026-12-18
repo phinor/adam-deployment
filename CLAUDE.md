@@ -86,7 +86,7 @@ sudo ./move-school.sh <domain> --from <user@source>
 tests/run.sh
 
 # Lint, as CI does
-git ls-files -z '*.sh' | xargs -0 shellcheck -x
+git ls-files -z '*.sh' | xargs -0 shellcheck -x   # ShellCheck 0.12 (pip install shellcheck-py), as CI
 
 # Lock/unlock deployments
 touch $APP_BASE_DIR/deploy.lock

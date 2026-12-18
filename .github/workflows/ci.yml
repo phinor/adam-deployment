@@ -26,6 +26,10 @@ jobs:
       - name: Syntax
         run: git ls-files -z '*.sh' | xargs -0 -n1 bash -n
 
+      # Pinned: versions differ in what they report, and the runner's own copy changes with the image.
+      - name: Install ShellCheck
+        run: pip install --user shellcheck-py==0.12.0.1
+
       - name: ShellCheck
         run: |
           shellcheck --version
