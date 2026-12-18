@@ -12,6 +12,7 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 - **`install.sh`** — One-time setup wizard. Prompts for config values, creates `deploy.conf`, installs dependencies (jq, cachetool), sets up the cron job.
 - **`deploy.conf`** / **`deploy.dist.conf`** — Runtime config (gitignored) and its template. Key vars: `GITHUB_REPO`, `TOKEN_PATH`, `APP_BASE_DIR`, `KEEP_RELEASES`, `FPM_USER`.
 - **`sync-configs.sh`** — Keeps school configuration files (`config.ini`, `config.<host>.ini`) in `$APP_BASE_DIR/configs` and links them into a release. Collects ordinary files from the live release first (they are newer than the shared copy), and removes links whose file has gone. Safe to re-run; also the repair command for `live`.
+- **`fetch-secrets.sh`** — Called by `deploy.sh` with the release JSON on stdin: downloads the release's `secrets.ini` asset (Google, Entra and Slack secrets shared by every school) into the new release, validates it, and replaces the copy carried from the live release. A failed download or a bad file aborts the deploy. A release with no asset keeps the carried file; with `REQUIRE_SECRETS=1` (set in `deploy.sh`) and nothing carried, the deploy aborts. Never prints a value. Plan: `docs/superpowers/plans/2026-11-07-shared-secrets-rotation.md` in phinor/adam.
 - **`reset_opcache.sh`** — Dynamically finds the PHP-FPM socket and clears OPcache via cachetool.
 - **`install-composer.sh`** / **`install-wkhtmltopdf.sh`** — Dependency installers with checksum validation.
 - **`move-database.sh`** — Moves one school's local MySQL database to mysql1/mysql3 (run as root on the school's server). Closes the school, copies, verifies row counts, repoints the configuration, runs `schema:refresh`. Resumable by step.
@@ -37,7 +38,8 @@ Cron (*/5) → git pull → deploy.sh
   3. Fetch latest release from GitHub API
   4. Compare commit hash with current.txt → skip if unchanged
   5. Download tarball → extract to releases/tmp-{hash}-{ts}/
-  6. Copy non-configuration .ini files (secrets.ini) from previous release, run composer install, apply override/ files,
+  6. Copy non-configuration .ini files (secrets.ini) from previous release, fetch the release's secrets.ini asset
+     (fetch-secrets.sh), run composer install, apply override/ files,
      link school configurations from configs/ (sync-configs.sh), run migrations
   7. Atomic move to releases/{hash}/, refresh configuration links, symlink live → releases/{hash}/
   8. Reset OPcache, update current.txt

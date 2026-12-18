@@ -20,7 +20,8 @@ generate an SSH key with `ssh-keygen`. Rerun the `cat ~/.ssh/id*.pub` command on
 9. Verify that a release folder has been created and that a `live` symbolic link exists within the deployment folder.
 10. Copy the school configuration files (`config.ini`, `config.*.ini`) from the existing installation into the live
     release folder. The next deployment moves them into the shared `configs` folder (see below) and replaces them with
-    links. Copy any other `*.ini` files (such as `secrets.ini`) into the live release folder as well.
+    links. Copy any other `*.ini` files into the live release folder as well. `secrets.ini` comes with each release
+    (`fetch-secrets.sh`), so it needs no copying once a release carries it.
 11. Verify site still works.
 
 ## Maintenance
