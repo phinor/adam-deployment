@@ -29,7 +29,7 @@ DOMAIN="test.adam.co.za"
 
 # A copy of the script with its libraries and a deploy.sh, so tests can change deploy.sh.
 mkdir -p "$WORK/tool"
-cp -r "$ROOT/lib" "$WORK/tool/lib"
+cp -R "$ROOT/lib" "$WORK/tool/lib"
 cp "$ROOT/migrate-source.sh" "$ROOT/sync-configs.sh" "$ROOT/rsync-sender.sh" "$WORK/tool/"
 echo 'carry_maintenance_locks "$a" "$b"' > "$WORK/tool/deploy.sh"
 SCRIPT="$WORK/tool/migrate-source.sh"
@@ -346,7 +346,7 @@ PATH="$WORK/bin:$PATH" FAKE_CRON="$BASE/cron" FAKE_CRON_OUT="$BASE/cron.out" run
 check "retire with an ordinary live file exits 0" [ $? -eq 0 ]
 check "the live file's content is what is retired" contains "$BASE/configs/retired/$TODAY/config.$DOMAIN.ini" "edited_db"
 check "no configuration left in configs" [ ! -e "$BASE/configs/config.$DOMAIN.ini" ]
-check "no configuration left in live" [ ! -e "$BASE/live/config.$DOMAIN.ini" ] && [ ! -L "$BASE/live/config.$DOMAIN.ini" ]
+if [ ! -e "$BASE/live/config.$DOMAIN.ini" ] && [ ! -L "$BASE/live/config.$DOMAIN.ini" ]; then pass "no configuration left in live"; else fail "no configuration left in live"; fi
 
 # --- retire fails when the configuration survives ---
 new_case

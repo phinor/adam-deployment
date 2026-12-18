@@ -85,15 +85,16 @@ LN_LINE=$(grep -n 'ln -sfn' "$DEPLOY" | head -1 | cut -d: -f1)
 check "deploy.sh sources lib/maintenance.sh" grep -q 'source "\$SCRIPT_DIR/lib/maintenance.sh"' "$DEPLOY"
 check "deploy.sh calls carry_maintenance_locks" [ -n "$CARRY_LINE" ]
 check "deploy.sh calls sync-configs.sh exactly twice" [ "$SYNC_CALLS" -eq 2 ]
-check "call comes after the second sync-configs.sh" [ -n "$CARRY_LINE" ] && [ -n "$SECOND_SYNC" ] && [ "$CARRY_LINE" -gt "$SECOND_SYNC" ]
-check "call comes before ln -sfn" [ -n "$CARRY_LINE" ] && [ -n "$LN_LINE" ] && [ "$CARRY_LINE" -lt "$LN_LINE" ]
-check "source comes before the call" [ -n "$SOURCE_LINE" ] && [ -n "$CARRY_LINE" ] && [ "$SOURCE_LINE" -lt "$CARRY_LINE" ]
+if [ -n "$CARRY_LINE" ] && [ -n "$SECOND_SYNC" ] && [ "$CARRY_LINE" -gt "$SECOND_SYNC" ]; then pass "call comes after the second sync-configs.sh"; else fail "call comes after the second sync-configs.sh"; fi
+if [ -n "$CARRY_LINE" ] && [ -n "$LN_LINE" ] && [ "$CARRY_LINE" -lt "$LN_LINE" ]; then pass "call comes before ln -sfn"; else fail "call comes before ln -sfn"; fi
+if [ -n "$SOURCE_LINE" ] && [ -n "$CARRY_LINE" ] && [ "$SOURCE_LINE" -lt "$CARRY_LINE" ]; then pass "source comes before the call"; else fail "source comes before the call"; fi
 
 # --- 5. Closing and opening a school ---
 # shellcheck disable=SC1091
 source "$ROOT/lib/common.sh" 2> /dev/null || fail "lib/common.sh can be sourced"
 
 BG_PIDS=""
+# shellcheck disable=SC2154 # p is the loop variable inside the trap
 trap 'for p in $BG_PIDS; do kill "$p" 2> /dev/null; done; rm -rf "$WORK"' EXIT
 background () { "$@" > /dev/null 2>&1 & BG_PIDS="$BG_PIDS $!"; LAST_PID=$!; }
 
@@ -149,7 +150,7 @@ START=$(date +%s)
 school_close x.test "Moving" > /dev/null 2>&1
 RC=$?
 ELAPSED=$(( $(date +%s) - START ))
-check "close waits for the queue worker, then succeeds" [ "$RC" -eq 0 ] && [ "$ELAPSED" -ge 1 ] && [ "$ELAPSED" -lt 15 ]
+if [ "$RC" -eq 0 ] && [ "$ELAPSED" -ge 1 ] && [ "$ELAPSED" -lt 15 ]; then pass "close waits for the queue worker, then succeeds"; else fail "close waits for the queue worker, then succeeds"; fi
 kill "$HOLDER" 2> /dev/null
 
 new_school

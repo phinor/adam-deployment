@@ -191,18 +191,18 @@ check "re-run completes" [ "$STATUS" -eq 0 ]
 check "re-run closes the school again" contains "$BASE/adam.log" "maintenance:enable"
 check "re-run dumps again despite a recorded copy" [ -f "$BASE/dump.log" ]
 check "re-run opens the school" contains "$BASE/adam.log" "maintenance:disable"
-check "requests are drained before the dump" [ "$(head -n 1 "$BASE/order.log")" = "drain" ] && contains "$BASE/order.log" "dump"
+if [ "$(head -n 1 "$BASE/order.log")" = "drain" ] && contains "$BASE/order.log" "dump"; then pass "requests are drained before the dump"; else fail "requests are drained before the dump"; fi
 check "the dump is in utf8mb4" contains "$BASE/dump.log" "--default-character-set=utf8mb4"
 CONF="$BASE/configs/config.$DOMAIN.ini"
 check "the configuration points at the target" contains "$CONF" 'db_host = "mysql1"'
 check "the configuration keeps its mode" [ "$(stat -c %a "$CONF")" = "640" ]
-check "the configuration is a file, not a link" [ -f "$CONF" ] && [ ! -L "$CONF" ]
+if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then pass "the configuration is a file, not a link"; else fail "the configuration is a file, not a link"; fi
 check "nothing is created in configs/replaced" [ ! -e "$BASE/configs/replaced" ]
 check "nothing is left behind in configs" [ "$(ls -A "$BASE/configs")" = "config.$DOMAIN.ini" ]
 KEPT=$(ls "$BASE/migrations/" | grep "^$DOMAIN.config.ini." | head -n 1)
 check "the old configuration is kept in the move's own folder" [ -n "$KEPT" ]
-check "the kept copy is 0600" [ -n "$KEPT" ] && [ "$(stat -c %a "$BASE/migrations/$KEPT")" = "600" ]
-check "the kept copy is the old one" [ -n "$KEPT" ] && contains "$BASE/migrations/$KEPT" 'db_host = "localhost"'
+if [ -n "$KEPT" ] && [ "$(stat -c %a "$BASE/migrations/$KEPT")" = "600" ]; then pass "the kept copy is 0600"; else fail "the kept copy is 0600"; fi
+if [ -n "$KEPT" ] && contains "$BASE/migrations/$KEPT" 'db_host = "localhost"'; then pass "the kept copy is the old one"; else fail "the kept copy is the old one"; fi
 
 # Requests still at work after the close stop the move before the copy.
 rerun_case
