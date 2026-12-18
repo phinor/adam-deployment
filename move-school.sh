@@ -116,11 +116,11 @@ if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = "root" ]; then
 fi
 
 load_deploy_conf
-WEBDATA="${MOVE_WEBDATA_DIR:-/var/webdata}"
+WEBDATA="${MOVE_WEBDATA_DIR:-$WEB_DATA_DIR}"
 APACHE_DIR="${MOVE_APACHE_DIR:-/etc/apache2/sites-available}"
-WEB_OWNER="${MOVE_WEB_OWNER:-www-data:www-data}"
-KEYRING_GROUP="${ADAM_KEYRING_GROUP:-www-data}"
-export CONFIGS_GROUP="${CONFIGS_GROUP:-www-data}"
+WEB_OWNER="${MOVE_WEB_OWNER:-$FPM_USER:$FPM_GROUP}"
+KEYRING_GROUP="${ADAM_KEYRING_GROUP:-$FPM_GROUP}"
+export CONFIGS_GROUP="${CONFIGS_GROUP:-$FPM_GROUP}"
 REMOTE_SSH="${MOVE_REMOTE_CMD:-sudo -u $SUDO_USER ssh}"
 RSYNC="${MOVE_RSYNC_CMD:-rsync}"
 RSYNC_SSH="sudo -u $SUDO_USER ssh"

@@ -5,42 +5,25 @@
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 CONFIG_FILE="${SCRIPT_DIR}/deploy.conf"
 
-if [ -f "$CONFIG_FILE" ]; then
-    # Only "eval" lines that look like "VAR=VALUE".
-    # This prevents execution of other commands.
-    eval "$(grep -E '^[a-zA-Z_][a-zA-Z0-9_]*=' "$CONFIG_FILE")"
+# Shared helpers. A missing or broken one stops the deployment here, before anything is changed.
+load_lib ()
+{
+    if [ ! -f "$SCRIPT_DIR/lib/$1" ]; then
+        echo "Error: $SCRIPT_DIR/lib/$1 is missing. Check this clone (git status)." >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/lib/$1" || { echo "Error: $SCRIPT_DIR/lib/$1 could not be loaded." >&2; exit 1; }
+}
+load_lib config.sh
+load_lib maintenance.sh
 
-    if [ -z "$GITHUB_REPO" ]; then
-        echo "Error: GITHUB_REPO is not set in deploy.conf." >&2
-        exit 1
-    fi
-    if [ -z "$TOKEN_PATH" ]; then
-        echo "Error: TOKEN_PATH is not set in deploy.conf." >&2
-        exit 1
-    fi
-    if [ -z "$KEEP_RELEASES" ]; then
-        echo "Warning: KEEP_RELEASES is not set in deploy.conf - assuming 5." >&2
-        KEEP_RELEASES=5
-    fi
-    if [ -z "$FPM_USER" ]; then
-        echo "Error: FPM_USER is not set in deploy.conf." >&2
-        exit 1
-    fi
-    if [ -z "$APP_BASE_DIR" ]; then
-        echo "Error: APP_BASE_DIR is not set in deploy.conf." >&2
-        exit 1
-    fi
-else
-    echo "Error: Configuration file not found at $CONFIG_FILE" >&2
-    exit 1
-fi
+# Reads only NAME=value lines, checks the required keys and fills in the optional ones.
+load_config "$CONFIG_FILE"
 
 # Set 'e' to exit on error and 'o pipefail' to ensure a pipeline's exit code
 # is the status of the last command to exit with a non-zero status.
 set -eo pipefail
-
-# Maintenance lock helpers (carry_maintenance_locks).
-source "$SCRIPT_DIR/lib/maintenance.sh"
 
 # --- Derived Variables ---
 RELEASES_DIR="$APP_BASE_DIR/releases"
@@ -198,7 +181,7 @@ fi
         # After the overrides, so an override cannot replace a link, and before the migrations,
         # which need every school's configuration.
         echo "Linking school configuration files from $CONFIGS_DIR..."
-        CONFIGS_GROUP="$FPM_USER" bash "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$TMP_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
+        CONFIGS_GROUP="$FPM_GROUP" bash "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$TMP_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
 
         # --- 5d. Run Database Migrations ---
         echo "Running database migrations for all tenants..."
@@ -222,7 +205,7 @@ fi
     # Link again just before the swap. A re-used release may predate the shared folder, and a
     # school added during the build must not be missing from the release that goes live.
     echo "Refreshing school configuration links in $NEW_RELEASE_PATH..."
-    CONFIGS_GROUP="$FPM_USER" bash "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$NEW_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
+    CONFIGS_GROUP="$FPM_GROUP" bash "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$NEW_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
 
     # Closed schools stay closed: the new release is built from a tarball and holds no locks.
     echo "Carrying maintenance locks over from the live release..."

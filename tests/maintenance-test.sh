@@ -77,12 +77,12 @@ check "carry through a link keeps the lock" holds "$FROM/.maintenance.a" "school
 
 # --- 4. deploy.sh uses it, in the right place ---
 DEPLOY="$ROOT/deploy.sh"
-SOURCE_LINE=$(grep -n 'lib/maintenance.sh' "$DEPLOY" | head -1 | cut -d: -f1)
+SOURCE_LINE=$(grep -n '^load_lib maintenance.sh' "$DEPLOY" | head -1 | cut -d: -f1)
 CARRY_LINE=$(grep -n 'carry_maintenance_locks "\$RESOLVED_LIVE_PATH" "\$NEW_RELEASE_PATH"' "$DEPLOY" | head -1 | cut -d: -f1)
 SYNC_CALLS=$(grep -c 'bash "\$SCRIPT_DIR/sync-configs.sh"' "$DEPLOY")
 SECOND_SYNC=$(grep -n 'bash "\$SCRIPT_DIR/sync-configs.sh"' "$DEPLOY" | sed -n 2p | cut -d: -f1)
 LN_LINE=$(grep -n 'ln -sfn' "$DEPLOY" | head -1 | cut -d: -f1)
-check "deploy.sh sources lib/maintenance.sh" grep -q 'source "\$SCRIPT_DIR/lib/maintenance.sh"' "$DEPLOY"
+check "deploy.sh loads lib/maintenance.sh" [ -n "$SOURCE_LINE" ]
 check "deploy.sh calls carry_maintenance_locks" [ -n "$CARRY_LINE" ]
 check "deploy.sh calls sync-configs.sh exactly twice" [ "$SYNC_CALLS" -eq 2 ]
 if [ -n "$CARRY_LINE" ] && [ -n "$SECOND_SYNC" ] && [ "$CARRY_LINE" -gt "$SECOND_SYNC" ]; then pass "call comes after the second sync-configs.sh"; else fail "call comes after the second sync-configs.sh"; fi
