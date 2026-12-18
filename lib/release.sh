@@ -24,6 +24,14 @@ set_release_paths ()
     GITHUB_API_URL="${GITHUB_API_URL:-https://api.github.com}"
 }
 
+# run_step <name> <command...>: records the step's name (for a failure report), then runs it.
+run_step ()
+{
+    echo "$1" > "$RUN_DIR/step"
+    shift
+    "$@"
+}
+
 # exit_if_manually_locked: ends the run, successfully, while deploy.lock exists.
 exit_if_manually_locked ()
 {
@@ -33,33 +41,66 @@ exit_if_manually_locked ()
     fi
 }
 
-# with_deploy_mutex <command...>: runs the command in a subshell holding deploy.mutex, and exits
-# with its outcome: 0 when it succeeded, 99 when another run holds the mutex, otherwise the
-# command's exit code.
+# with_deploy_mutex <command...>: runs the command in a subshell holding deploy.mutex, records the
+# outcome in deploy-status, reports a failure to BugSnag, and exits: 0 when it succeeded, 99 when
+# another run holds the mutex, otherwise the command's exit code.
 with_deploy_mutex ()
 {
-    local rc
+    local rc tee_pid result
+    # This run's output, current step and target release, for the failure report. Each run has
+    # its own folder, since a run that finds the mutex held must not touch the running one's.
+    RUN_DIR=$(mktemp -d "$APP_BASE_DIR/.deploy-run.XXXXXX")
+    : > "$RUN_DIR/output"
+
     # Not `( ... ) || rc=$?`: Bash ignores errexit inside the left side of ||, so a failing step
     # would not stop the deployment. errexit is off only while the subshell's status is taken.
+    # The output is copied to a file as well (cron sends it to the log, which cannot be read back
+    # by run), so a failure report can carry its last lines.
     set +e
     (
         set -e
         flock -n -E 99 200
         echo "Automatic lock acquired on $AUTO_LOCK_FILE. Proceeding with deployment."
+        # Folders left by a run that was killed; with the mutex held, none is in use.
+        find "$APP_BASE_DIR" -maxdepth 1 -name '.deploy-run.*' ! -path "$RUN_DIR" -exec rm -rf {} +
         "$@"
-    ) 200> "$AUTO_LOCK_FILE"
+    ) 200> "$AUTO_LOCK_FILE" > >(tee -a "$RUN_DIR/output") 2>&1
     rc=$?
+    tee_pid=$!
     set -e
+    wait "$tee_pid" 2> /dev/null || true
 
-    if [ "$rc" -eq 0 ]; then
-        echo "Deployment finished and automatic lock released."
-        exit 0
-    elif [ "$rc" -eq 99 ]; then
+    if [ "$rc" -eq 99 ]; then
+        rm -rf "$RUN_DIR"
         echo "Deployment is already in progress (another instance holds lock on $AUTO_LOCK_FILE). Aborting." >&2
         exit 99
     fi
+
+    if [ "$rc" -eq 0 ]; then
+        result=$(cat "$RUN_DIR/result" 2> /dev/null || echo deployed)
+        status_set last_run "$(date +%s)" result "$result" release "$(cat "$RUN_DIR/target" 2> /dev/null || true)" \
+            step "" exit_code "" || echo "Warning: could not write $(status_file)."
+        rm -rf "$RUN_DIR"
+        echo "Deployment finished and automatic lock released."
+        exit 0
+    fi
+
     echo "Deployment FAILED with exit code $rc. Automatic lock released." >&2
+    record_failure "$rc"
+    rm -rf "$RUN_DIR"
     exit "$rc"
+}
+
+# record_failure <exit-code>: writes the failure to deploy-status and reports it.
+record_failure ()
+{
+    local rc="$1" step target
+    step=$(cat "$RUN_DIR/step" 2> /dev/null || echo "start")
+    target=$(cat "$RUN_DIR/target" 2> /dev/null || true)
+    status_set last_run "$(date +%s)" result failed release "$target" step "$step" exit_code "$rc" \
+        || echo "Warning: could not write $(status_file)."
+    report_failure DeploymentFailed "$step" "Deployment failed in step '$step' (exit code $rc)" \
+        "$target" "$RUN_DIR/output"
 }
 
 # deploy_latest_release: the whole deployment, run under the mutex.
@@ -69,14 +110,16 @@ deploy_latest_release ()
     echo "Deployment started at: $(date)"
     echo "======================================================================"
 
-    read_github_token
+    run_step "read the GitHub token" read_github_token
     mkdir -p "$RELEASES_DIR"
-    fetch_latest_release
+    run_step "fetch the latest release" fetch_latest_release
+    echo "$LATEST_HASH" > "$RUN_DIR/target"
 
     local current_hash=""
     [ -f "$CURRENT_VERSION_FILE" ] && current_hash=$(cat "$CURRENT_VERSION_FILE")
     if [ "$LATEST_HASH" == "$current_hash" ]; then
         echo "Application is already up to date (Version: $current_hash)."
+        echo current > "$RUN_DIR/result"
         exit 0
     fi
     echo "Target version detected: '$LATEST_HASH'. Current live version is '$current_hash'."
@@ -93,9 +136,9 @@ deploy_latest_release ()
         build_release
     fi
 
-    activate_release
-    prune_releases
-    validate_live_link
+    run_step "activate the release" activate_release
+    run_step "prune old releases" prune_releases
+    run_step "validate the live link" validate_live_link
     echo "Deployment of version $LATEST_HASH successful!"
 }
 
@@ -146,6 +189,7 @@ build_release ()
     trap 'echo "Deployment failed. Cleaning up..."; rm -rf "$TMP_RELEASE_PATH"; [ -z "$TMP_ARCHIVE" ] || rm -f "$TMP_ARCHIVE"; exit 1' EXIT SIGHUP SIGINT SIGTERM
 
     echo "New release detected. Building in temporary directory: $TMP_RELEASE_PATH"
+    echo "download the release" > "$RUN_DIR/step"
 
     echo "Downloading release archive from $TARBALL_URL"
     TMP_ARCHIVE=$(mktemp /tmp/release.XXXXXX.tar.gz)
@@ -164,11 +208,14 @@ build_release ()
 
     echo "$LATEST_HASH" > "$TMP_RELEASE_PATH/includes/current.txt"
 
+    echo "fetch the shared secrets" > "$RUN_DIR/step"
+
     carry_release_ini "$RESOLVED_LIVE_PATH" "$TMP_RELEASE_PATH"
 
     echo "Fetching shared secrets..."
     echo "$LATEST_RELEASE_INFO" | GH_TOKEN="$GH_TOKEN" REQUIRE_SECRETS="$REQUIRE_SECRETS" fetch_release_secrets "$TMP_RELEASE_PATH"
 
+    echo "composer install" > "$RUN_DIR/step"
     echo "Running composer install..."
     if (cd "$TMP_RELEASE_PATH" && composer install --no-dev --optimize-autoloader --no-progress); then
         echo "Composer install successful."
@@ -177,7 +224,8 @@ build_release ()
         exit 1
     fi
 
-    apply_overrides "$TMP_RELEASE_PATH"
+    run_step "apply overrides" apply_overrides "$TMP_RELEASE_PATH"
+    echo "link school configurations" > "$RUN_DIR/step"
 
     # After the overrides, so an override cannot replace a link, and before the migrations, which
     # need every school's configuration.
@@ -192,6 +240,7 @@ build_release ()
         echo "Error: Database migrations failed! Continuing. This should be reported by ADAM."
     fi
 
+    echo "move the release into place" > "$RUN_DIR/step"
     echo "Build successful. Moving to final destination."
     touch "$TMP_RELEASE_PATH"
     mv "$TMP_RELEASE_PATH" "$NEW_RELEASE_PATH"

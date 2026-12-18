@@ -31,7 +31,7 @@ load_lib ()
 main ()
 {
     local lib
-    for lib in config.sh configs.sh secrets.sh maintenance.sh release.sh; do
+    for lib in config.sh status.sh report.sh configs.sh secrets.sh maintenance.sh release.sh; do
         load_lib "$lib"
     done
 

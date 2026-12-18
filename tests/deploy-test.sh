@@ -22,7 +22,7 @@ lacks () { ! grep -qF -- "$2" "$1"; }
 equals () { [ "$1" = "$2" ]; }
 
 # --- Fakes ---
-mkdir -p "$WORK/bin" "$WORK/api" "$WORK/tarballs"
+mkdir -p "$WORK/bin" "$WORK/api" "$WORK/tarballs" "$WORK/reports"
 
 # curl: the API URL answers $WORK/api/latest.json; a tarball URL (…/tarball/<tag>) is served
 # from $WORK/tarballs/<tag>.tar.gz, or fails like curl --fail on a 404.
@@ -39,6 +39,10 @@ while [ $# -gt 0 ]; do
 done
 echo "curl $url" >> "$FAKE_LOG"
 case "$url" in
+    https://notify.test*)
+        [ -z "${FAKE_NOTIFY_FAILS:-}" ] || exit 7
+        cat > "$FAKE_REPORTS/$(date +%s%N).json"
+        exit 0 ;;
     */releases/latest) body="$FAKE_API/latest.json" ;;
     */tarball/*) body="$FAKE_TARBALLS/${url##*/}.tar.gz" ;;
     *) exit 22 ;;
@@ -50,7 +54,10 @@ EOF
 cat > "$WORK/bin/composer" <<'EOF'
 #!/bin/bash
 echo "composer $*" >> "$FAKE_LOG"
-[ -z "${FAKE_COMPOSER_FAILS:-}" ]
+if [ -n "${FAKE_COMPOSER_FAILS:-}" ]; then
+    echo "Your requirements could not be resolved (token ghp_abcdefghijklmnopqrstuvwxyz0123456789)"
+    exit 1
+fi
 EOF
 
 # php <release>/adam <command>: logs which release ran which command.
@@ -106,11 +113,15 @@ deploy ()
 {
     : > "$WORK/fake.log"
     (cd "$CLONE" && PATH="$WORK/bin:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_API="$WORK/api" \
-        FAKE_TARBALLS="$WORK/tarballs" ./deploy.sh) > "$WORK/out" 2>&1
+        FAKE_TARBALLS="$WORK/tarballs" FAKE_REPORTS="$WORK/reports" BUGSNAG_NOTIFY_URL="https://notify.test/" \
+        ./deploy.sh) > "$WORK/out" 2>&1
     RC=$?
 }
 
 live_release () { basename "$(readlink -f "$BASE/live")"; }
+reports () { find "$WORK/reports" -name '*.json' | wc -l; }
+last_report () { find "$WORK/reports" -name '*.json' | sort | tail -n 1; }
+status () { awk -v key="$1" 'index($0, key "=") == 1 { v = substr($0, length(key) + 2) } END { print v }' "$BASE/deploy-status"; }
 
 mkdir -p "$BASE/configs"
 echo "[settings]" > "$BASE/configs/config.school.test.ini"
@@ -131,6 +142,9 @@ check "first: queue restarted" contains "$WORK/fake.log" "php aaa1111 queue:rest
 check "first: OPcache reset as FPM_USER" contains "$WORK/fake.log" "sudo -u $(id -un) /usr/local/bin/reset_opcache.sh"
 check "first: says it succeeded" contains "$WORK/out" "Deployment of version aaa1111 successful!"
 check "first: no temporary folder left" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
+check "first: no run folder left" [ -z "$(find "$BASE" -maxdepth 1 -name '.deploy-run.*')" ]
+check "first: status says deployed" equals "$(status result)|$(status release)" "deployed|aaa1111"
+check "first: nothing reported" equals "$(reports)" 0
 
 # --- 2. Nothing new ---
 deploy
@@ -138,6 +152,7 @@ check "unchanged: exits 0" equals "$RC" 0
 check "unchanged: says so" contains "$WORK/out" "Application is already up to date (Version: aaa1111)."
 check "unchanged: downloads nothing" lacks "$WORK/fake.log" "tarball"
 check "unchanged: runs no ADAM command" lacks "$WORK/fake.log" "php "
+check "unchanged: status says current" equals "$(status result)" "current"
 
 # --- 3. A failed build leaves live alone ---
 make_release bbb2222
@@ -148,6 +163,28 @@ check "failed build: current.txt unchanged" equals "$(cat "$BASE/current.txt")" 
 check "failed build: temporary folder removed" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
 check "failed build: no release folder" [ ! -e "$BASE/releases/bbb2222" ]
 check "failed build: no migrations" lacks "$WORK/fake.log" "schema:migrate"
+check "failed build: status names the step" equals "$(status result)|$(status step)|$(status release)" "failed|composer install|bbb2222"
+check "failed build: reported once" equals "$(reports)" 1
+REPORT=$(last_report)
+check "report: class" equals "$(jq -r '.events[0].exceptions[0].errorClass' "$REPORT")" "DeploymentFailed"
+check "report: the step is the context" equals "$(jq -r '.events[0].context' "$REPORT")" "composer install"
+check "report: grouped by class and step" equals "$(jq -r '.events[0].groupingHash' "$REPORT")" "DeploymentFailed:composer install"
+check "report: target and live releases" equals "$(jq -r '.events[0].metaData.deployment | .target_release + "|" + .live_release' "$REPORT")" "bbb2222|aaa1111"
+check "report: carries the output" grep -q "could not be resolved" <<< "$(jq -r '.events[0].metaData.deployment.output' "$REPORT")"
+check "report: no token in it" lacks "$REPORT" "ghp_abcdefghij"
+check "report: says it reported" contains "$WORK/out" "Reported to BugSnag"
+
+FAKE_COMPOSER_FAILS=1 deploy
+check "same failure again: not reported again" equals "$(reports)" 1
+check "same failure again: still fails" [ "$RC" -ne 0 ]
+
+# The report window: a failure reported over a day ago is reported again.
+sed -i 's/^reported_at=.*/reported_at=1/' "$BASE/deploy-status"
+FAKE_NOTIFY_FAILS=1 FAKE_COMPOSER_FAILS=1 deploy
+check "unreachable BugSnag: says so" contains "$WORK/out" "could not report this failure"
+check "unreachable BugSnag: exit code unchanged" equals "$RC" 1
+FAKE_COMPOSER_FAILS=1 deploy
+check "a day later: reported again" equals "$(reports)" 2
 
 # --- 4. The next run retries it ---
 deploy
@@ -204,7 +241,10 @@ check "maintenance: the closed school stays closed" [ -f "$BASE/releases/eee5555
 # --- 10. A step that fails part-way (a corrupt archive) stops the run ---
 echo "not a tarball" > "$WORK/tarballs/ggg7777.tar.gz"
 point_latest_at ggg7777
+BEFORE=$(reports)
 deploy
+check "corrupt archive: a new failure is reported at once" equals "$(reports)" $((BEFORE + 1))
+check "corrupt archive: the step is named" equals "$(jq -r '.events[0].context' "$(last_report)")" "download the release"
 check "corrupt archive: exits non-zero" [ "$RC" -ne 0 ]
 check "corrupt archive: says it failed" contains "$WORK/out" "Deployment FAILED"
 check "corrupt archive: live unchanged" equals "$(live_release)" "eee5555"
