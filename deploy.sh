@@ -39,6 +39,9 @@ fi
 # is the status of the last command to exit with a non-zero status.
 set -eo pipefail
 
+# Maintenance lock helpers (carry_maintenance_locks).
+source "$SCRIPT_DIR/lib/maintenance.sh"
+
 # --- Derived Variables ---
 RELEASES_DIR="$APP_BASE_DIR/releases"
 OVERRIDE_DIR="$APP_BASE_DIR/override"
@@ -220,6 +223,10 @@ fi
     # school added during the build must not be missing from the release that goes live.
     echo "Refreshing school configuration links in $NEW_RELEASE_PATH..."
     CONFIGS_GROUP="$FPM_USER" bash "$SCRIPT_DIR/sync-configs.sh" "$CONFIGS_DIR" "$NEW_RELEASE_PATH" "$RESOLVED_LIVE_PATH"
+
+    # Closed schools stay closed: the new release is built from a tarball and holds no locks.
+    echo "Carrying maintenance locks over from the live release..."
+    carry_maintenance_locks "$RESOLVED_LIVE_PATH" "$NEW_RELEASE_PATH"
 
     echo "Activating release: $LATEST_HASH"
     ln -sfn "$NEW_RELEASE_PATH" "$LIVE_LINK"

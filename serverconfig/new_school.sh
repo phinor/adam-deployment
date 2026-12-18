@@ -25,40 +25,11 @@ DEPLOY_MUTEX="$APP_BASE_DIR/deploy.mutex"
 APACHE_AVAIL_DIR="/etc/apache2/sites-available"
 LOG_FILE="./adam_setup.log"
 
-# --- Formatting ---
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+# --- Shared helpers (colours, log, error_exit, generate_password) ---
+# shellcheck disable=SC1091
+source "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
 
 # --- Functions ---
-
-log() {
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
-}
-
-error_exit() {
-    echo -e "${RED}ERROR: $1${NC}"
-    log "ERROR: $1"
-    exit 1
-}
-
-generate_password() {
-    local pass
-    while true; do
-        # FIXED: Use raw bytes (openssl rand 500) instead of base64.
-        pass=$(LC_ALL=C openssl rand 500 | tr -dc 'a-zA-Z0-9!@^_-' | head -c 20)
-
-        # Verify compliance: Must have Upper, Lower, Digit, AND Symbol
-        if echo "$pass" | grep -q '[A-Z]' && \
-           echo "$pass" | grep -q '[a-z]' && \
-           echo "$pass" | grep -q '[0-9]' && \
-           echo "$pass" | grep -q '[!@^_-]'; then
-            echo "$pass"
-            break
-        fi
-    done
-}
 
 test_mysql_connection() {
     local host=$1
