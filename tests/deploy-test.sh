@@ -22,7 +22,7 @@ lacks () { ! grep -qF -- "$2" "$1"; }
 equals () { [ "$1" = "$2" ]; }
 
 # --- Fakes ---
-mkdir -p "$WORK/bin" "$WORK/api" "$WORK/tarballs" "$WORK/reports"
+mkdir -p "$WORK/bin" "$WORK/api" "$WORK/tarballs" "$WORK/assets" "$WORK/reports"
 
 # curl: the API URL answers $WORK/api/latest.json; a tarball URL (…/tarball/<tag>) is served
 # from $WORK/tarballs/<tag>.tar.gz, or fails like curl --fail on a 404.
@@ -62,6 +62,7 @@ case "$url" in
         fi
         body="$FAKE_API/latest.json" ;;
     */tarball/*) body="$FAKE_TARBALLS/${url##*/}.tar.gz" ;;
+    */releases/assets/*) body="$FAKE_ASSETS/${url##*/}" ;;
     *) exit 22 ;;
 esac
 [ -f "$body" ] || exit 22
@@ -124,10 +125,33 @@ make_release ()
     point_latest_at "$tag"
 }
 
+# point_latest_at <tag> [<asset>...]: the API's latest release is <tag>, with the named files in
+# $WORK/assets as its assets.
 point_latest_at ()
 {
-    printf '{"tag_name":"%s","tarball_url":"https://api.github.com/repos/phinor/adam/tarball/%s","assets":[]}\n' \
-        "$1" "$1" > "$WORK/api/latest.json"
+    local tag="$1" assets="" name
+    shift
+    for name in "$@"; do
+        assets="$assets${assets:+,}{\"name\":\"$name\",\"url\":\"https://api.github.com/repos/phinor/adam/releases/assets/$name\"}"
+    done
+    printf '{"tag_name":"%s","tarball_url":"https://api.github.com/repos/phinor/adam/tarball/%s","assets":[%s]}\n' \
+        "$tag" "$tag" "$assets" > "$WORK/api/latest.json"
+}
+
+# make_build <tag>: builds adam-<tag>.tar.gz (as create-release.yml does: one top-level folder
+# adam-<tag>/, with vendor/) and its .sha256 in $WORK/assets, and points the latest release at
+# them. GitHub's tarball for the tag is made too, so a test sees which one was installed.
+make_build ()
+{
+    local tag="$1" src="$WORK/build/adam-$1"
+    make_release "$tag"
+    mkdir -p "$src/includes" "$src/vendor"
+    echo "<?php // $tag" > "$src/adam"
+    echo "$tag build" > "$src/VERSION"
+    echo "<?php // autoload" > "$src/vendor/autoload.php"
+    tar -czf "$WORK/assets/adam-$tag.tar.gz" -C "$WORK/build" "adam-$tag"
+    (cd "$WORK/assets" && sha256sum "adam-$tag.tar.gz" > "adam-$tag.tar.gz.sha256")
+    point_latest_at "$tag" "adam-$tag.tar.gz" "adam-$tag.tar.gz.sha256"
 }
 
 # deploy: runs deploy.sh as cron does; output in $WORK/out, exit code in $RC.
@@ -135,8 +159,8 @@ deploy ()
 {
     : > "$WORK/fake.log"
     (cd "$CLONE" && PATH="$WORK/bin:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_API="$WORK/api" \
-        FAKE_TARBALLS="$WORK/tarballs" FAKE_REPORTS="$WORK/reports" BUGSNAG_NOTIFY_URL="https://notify.test/" \
-        OPCACHE_SCRIPT_INSTALLED="$WORK/installed-reset_opcache.sh" \
+        FAKE_TARBALLS="$WORK/tarballs" FAKE_ASSETS="$WORK/assets" FAKE_REPORTS="$WORK/reports" \
+        BUGSNAG_NOTIFY_URL="https://notify.test/" OPCACHE_SCRIPT_INSTALLED="$WORK/installed-reset_opcache.sh" \
         DEPLOY_CHECKS_PER_RUN="${CHECKS:-1}" DEPLOY_CHECK_INTERVAL="${INTERVAL:-0}" \
         ./deploy.sh) > "$WORK/out" 2>&1
     RC=$?
@@ -421,6 +445,59 @@ FAKE_API_STATUS=502 deploy
 check "API error: exits non-zero" [ "$RC" -ne 0 ]
 check "API error: names the status" contains "$WORK/out" "HTTP 502"
 check "API error: live unchanged" equals "$(live_release)" "lll2222"
+
+# --- 16. A release with a build installs it, without composer ---
+make_build bbb7777
+deploy
+check "build: exits 0" equals "$RC" 0
+check "build: live is the release" equals "$(live_release)" "bbb7777"
+check "build: the build was installed, not GitHub's tarball" equals "$(cat "$BASE/releases/bbb7777/VERSION")" "bbb7777 build"
+check "build: GitHub's tarball not downloaded" lacks "$WORK/fake.log" "tarball/bbb7777"
+check "build: composer skipped" lacks "$WORK/fake.log" "composer"
+check "build: says so" contains "$WORK/out" "composer install skipped"
+check "build: the release knows its version" equals "$(cat "$BASE/releases/bbb7777/includes/current.txt")" "bbb7777"
+check "build: migrations ran" contains "$WORK/fake.log" "php tmp-bbb7777-"
+
+# --- 17. A build that does not match its checksum is refused ---
+make_build ccc8888
+echo "0000000000000000000000000000000000000000000000000000000000000000  adam-ccc8888.tar.gz" > "$WORK/assets/adam-ccc8888.tar.gz.sha256"
+point_latest_at ccc8888 adam-ccc8888.tar.gz adam-ccc8888.tar.gz.sha256
+deploy
+check "bad checksum: exits non-zero" [ "$RC" -ne 0 ]
+check "bad checksum: says so" contains "$WORK/out" "does not match"
+check "bad checksum: no fallback to GitHub's tarball" lacks "$WORK/fake.log" "tarball/ccc8888"
+check "bad checksum: live unchanged" equals "$(live_release)" "bbb7777"
+check "bad checksum: no release folder" [ ! -e "$BASE/releases/ccc8888" ]
+
+# --- 18. A build without its checksum is refused ---
+point_latest_at ccc8888 adam-ccc8888.tar.gz
+DEPLOY_NOW=1 deploy
+check "no checksum: exits non-zero" [ "$RC" -ne 0 ]
+check "no checksum: says so" contains "$WORK/out" "no adam-ccc8888.tar.gz.sha256"
+check "no checksum: live unchanged" equals "$(live_release)" "bbb7777"
+
+# --- 19. A build without vendor/ is refused ---
+rm -rf "$WORK/build/adam-ccc8888/vendor"
+tar -czf "$WORK/assets/adam-ccc8888.tar.gz" -C "$WORK/build" "adam-ccc8888"
+(cd "$WORK/assets" && sha256sum "adam-ccc8888.tar.gz" > "adam-ccc8888.tar.gz.sha256")
+point_latest_at ccc8888 adam-ccc8888.tar.gz adam-ccc8888.tar.gz.sha256
+DEPLOY_NOW=1 deploy
+check "no vendor: exits non-zero" [ "$RC" -ne 0 ]
+check "no vendor: says so" contains "$WORK/out" "no vendor/autoload.php"
+check "no vendor: live unchanged" equals "$(live_release)" "bbb7777"
+check "no vendor: temporary folder removed" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
+
+# --- 20. REQUIRE_BUILD=1 refuses a release without one ---
+make_release ddd9999
+sed -i 's/^REQUIRE_BUILD=0$/REQUIRE_BUILD=1/' "$CLONE/deploy.sh"
+DEPLOY_NOW=1 deploy
+sed -i 's/^REQUIRE_BUILD=1$/REQUIRE_BUILD=0/' "$CLONE/deploy.sh"
+check "build required: exits non-zero" [ "$RC" -ne 0 ]
+check "build required: says so" contains "$WORK/out" "has no adam-ddd9999.tar.gz build"
+check "build required: live unchanged" equals "$(live_release)" "bbb7777"
+DEPLOY_NOW=1 deploy
+check "build not required: GitHub's tarball installed" equals "$(live_release)" "ddd9999"
+check "build not required: composer ran" contains "$WORK/fake.log" "composer install"
 
 echo
 if [ "$FAILS" -gt 0 ]; then

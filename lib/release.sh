@@ -332,11 +332,19 @@ build_release ()
     echo "New release detected. Building in temporary directory: $TMP_RELEASE_PATH"
     echo "download the release" > "$RUN_DIR/step"
 
-    echo "Downloading release archive from $TARBALL_URL"
     TMP_ARCHIVE=$(mktemp /tmp/release.XXXXXX.tar.gz)
-    curl -s -L --fail -o "$TMP_ARCHIVE" \
-        -H "Authorization: Bearer $GH_TOKEN" \
-        "$TARBALL_URL"
+    local built=0
+    if fetch_release_build "$TMP_ARCHIVE"; then
+        built=1
+    elif [ "$REQUIRE_BUILD" = "1" ]; then
+        echo "Error: this release has no adam-$LATEST_HASH.tar.gz build. Aborting."
+        exit 1
+    else
+        echo "Downloading release archive from $TARBALL_URL"
+        curl -s -L --fail -o "$TMP_ARCHIVE" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$TARBALL_URL"
+    fi
 
     # -m sets the files' times to now, so the new release is the newest for ls -t when pruning.
     tar -xzmf "$TMP_ARCHIVE" -C "$TMP_RELEASE_PATH" --strip-components=1
@@ -356,13 +364,21 @@ build_release ()
     echo "Fetching shared secrets..."
     echo "$LATEST_RELEASE_INFO" | GH_TOKEN="$GH_TOKEN" REQUIRE_SECRETS="$REQUIRE_SECRETS" fetch_release_secrets "$TMP_RELEASE_PATH"
 
-    echo "composer install" > "$RUN_DIR/step"
-    echo "Running composer install..."
-    if (cd "$TMP_RELEASE_PATH" && composer install --no-dev --optimize-autoloader --no-progress); then
-        echo "Composer install successful."
+    if [ "$built" = "1" ]; then
+        if [ ! -f "$TMP_RELEASE_PATH/vendor/autoload.php" ]; then
+            echo "Error: the build of $LATEST_HASH has no vendor/autoload.php. Aborting."
+            exit 1
+        fi
+        echo "The build carries vendor/: composer install skipped."
     else
-        echo "Composer install failed. Aborting."
-        exit 1
+        echo "composer install" > "$RUN_DIR/step"
+        echo "Running composer install..."
+        if (cd "$TMP_RELEASE_PATH" && composer install --no-dev --optimize-autoloader --no-progress); then
+            echo "Composer install successful."
+        else
+            echo "Composer install failed. Aborting."
+            exit 1
+        fi
     fi
 
     run_step "apply overrides" apply_overrides "$TMP_RELEASE_PATH"
@@ -386,6 +402,50 @@ build_release ()
     touch "$TMP_RELEASE_PATH"
     mv "$TMP_RELEASE_PATH" "$NEW_RELEASE_PATH"
     trap - EXIT SIGHUP SIGINT SIGTERM
+}
+
+# release_asset_url <name>: the API URL of the latest release's asset called <name>, or nothing.
+release_asset_url ()
+{
+    echo "$LATEST_RELEASE_INFO" | jq -r --arg name "$1" '[.assets[]? | select(.name == $name) | .url][0] // empty'
+}
+
+# download_asset <url> <file>: downloads a release asset through the asset API, as fetch_release_secrets does.
+download_asset ()
+{
+    curl -sS -L --fail --connect-timeout 20 --max-time 600 \
+        -H "Accept: application/octet-stream" -H "Authorization: Bearer $GH_TOKEN" \
+        -o "$2" "$1"
+}
+
+# fetch_release_build <file>: downloads the release's build, adam-<tag>.tar.gz (made by ADAM's
+# create-release.yml, with vendor/ installed), into <file>, and checks it against the
+# adam-<tag>.tar.gz.sha256 asset. Returns 1 when the release has no build, so the caller can fall
+# back to GitHub's tarball and composer install; exits when a build is there but cannot be
+# downloaded or does not match its checksum, so a damaged build is never installed instead.
+fetch_release_build ()
+{
+    local archive="$1" name="adam-$LATEST_HASH.tar.gz" url sum_url expected actual
+    url=$(release_asset_url "$name")
+    [ -n "$url" ] || return 1
+    sum_url=$(release_asset_url "$name.sha256")
+    if [ -z "$sum_url" ]; then
+        echo "Error: the release has $name but no $name.sha256. Aborting."
+        exit 1
+    fi
+
+    echo "Downloading the build $name"
+    if ! download_asset "$url" "$archive" || ! download_asset "$sum_url" "$RUN_DIR/build.sha256"; then
+        echo "Error: could not download $name or its checksum. Aborting."
+        exit 1
+    fi
+    expected=$(awk 'NR == 1 { print tolower($1) }' "$RUN_DIR/build.sha256")
+    actual=$(sha256sum "$archive" | awk '{ print $1 }')
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$expected" != "$actual" ]; then
+        echo "Error: $name does not match $name.sha256. Aborting."
+        exit 1
+    fi
+    echo "Checksum matches."
 }
 
 # apply_overrides <release-dir>: copies override/ (site-specific files) over the release.

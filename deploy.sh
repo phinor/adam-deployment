@@ -20,6 +20,11 @@ SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 # shellcheck disable=SC2034 # read by build_release in lib/release.sh
 REQUIRE_SECRETS=0
 
+# Set to 1 once every release carries an adam-<tag>.tar.gz build, to refuse releases without one
+# (GitHub's tarball and composer install are then no longer used).
+# shellcheck disable=SC2034 # read by build_release in lib/release.sh
+REQUIRE_BUILD=0
+
 # load_lib <file>: sources lib/<file>. A missing or broken one stops the deployment before
 # anything is changed.
 load_lib ()
