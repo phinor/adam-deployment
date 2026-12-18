@@ -16,10 +16,7 @@
 # - Ubuntu 20.04 (Focal Fossa)
 # - Ubuntu 18.04 (Bionic Beaver)
 #
-# Usage:
-# 1. Save the script (e.g., install.sh)
-# 2. Make it executable: chmod +x install.sh
-# 3. Run with root privileges: sudo ./install.sh
+# Usage: sudo provision/03-wkhtmltopdf.sh
 #
 # ==============================================================================
 

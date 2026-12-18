@@ -93,6 +93,24 @@ check "load_deploy_conf runs nothing in deploy.conf" [ ! -e "$WORK/ran" ]
 ) > "$WORK/conf.out"
 check "load_deploy_conf defaults without deploy.conf" equals "$(cat "$WORK/conf.out")" "/var/www/adam|www-data|www-data|/var/webdata"
 
+# --- render_template ---
+printf 'a={{A}} b={{B}}\nplain\n' > "$WORK/t.tpl"
+check "render_template fills placeholders" equals "$(render_template "$WORK/t.tpl" "A=x&y\\1" "B=/p/q")" "a=x&y\\1 b=/p/q
+plain"
+fails "render_template refuses a missing value" render_template "$WORK/t.tpl" "A=1"
+for tpl in "$ROOT"/templates/*; do
+    case "$(basename "$tpl")" in
+        sudoers-opcache) want="DEPLOY_USER FPM_USER" ;;
+        logrotate-deployment) want="LOG_FILE" ;;
+        php-adam.ini) want="TIMEZONE" ;;
+        apache-vhost.conf) want="DOMAIN LIVE_DIR SERVER_ALIAS_LINE" ;;
+        school-config.ini) want="DB_HOST DB_NAME DB_PASS DB_USER DOMAIN LIVE_DIR SCHOOL WEB_DATA_DIR" ;;
+        *) want="(unknown template: add it here and to its caller)" ;;
+    esac
+    have=$(grep -oE '\{\{[A-Z_][A-Z0-9_]*\}\}' "$tpl" | tr -d '{}' | sort -u | paste -sd ' ' -)
+    check "template $(basename "$tpl") takes exactly what its caller passes" equals "$have" "$want"
+done
+
 # --- 4. adam ---
 LIVE_DIR="$WORK/live"
 ADAM_CMD="echo RAN" adam school.test schema:status --foo > "$WORK/adam.out"

@@ -7,6 +7,12 @@ PHP_VERSION="8.4"
 TIMEZONE="Africa/Johannesburg"
 LOGFILE="/var/log/adam_web_install.log"
 
+# render_template; this script's own log () below replaces the shared one.
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+TEMPLATES_DIR="$SCRIPT_DIR/../templates"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/../lib/common.sh"
+
 # --- Functions ---
 
 check_root() {
@@ -94,15 +100,7 @@ configure_php() {
     for path in "fpm" "cli"; do
         DEST="/etc/php/$PHP_VERSION/$path/conf.d/99-adam-custom.ini"
         # Only write if file doesn't exist or we want to enforce updates
-        cat <<EOF > "$DEST"
-max_input_vars = 5000
-post_max_size = 1G
-upload_max_filesize = 500M
-max_file_uploads = 200
-date.timezone = $TIMEZONE
-error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT
-display_errors = Off
-EOF
+        render_template "$TEMPLATES_DIR/php-adam.ini" "TIMEZONE=$TIMEZONE" > "$DEST"
     done
 }
 
@@ -177,7 +175,7 @@ update_firewall_web
 # Download Default Index if missing
 if [ ! -f /var/www/html/index.html ]; then
     log "Downloading default index page..."
-    curl -L -k "https://school1.adam.co.za/index.html" -o /var/www/html/index.html || true
+    curl -fsSL "https://school1.adam.co.za/index.html" -o /var/www/html/index.html || true
 fi
 
 echo

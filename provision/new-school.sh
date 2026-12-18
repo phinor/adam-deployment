@@ -188,25 +188,11 @@ chmod -R 750 "$BASE_WEB_DIR/adam/$school"
 log "Generating config.ini..."
 temp_config=$(mktemp)
 
-cat << EOF > "$temp_config"
-[database]
-db_host = $db_host
-db_name = $db_name
-db_user = $db_user
-db_pass = "$db_pass"
-
-[configuration]
-installdir = $BASE_APP_DIR/
-url = https://$domain/
-
-[settings]
-settings [ dir_temp ] = $BASE_WEB_DIR/temp/$school/
-settings [ cron_backup_location ] = $BASE_WEB_DIR/adam/$school/backup/
-settings [ external_url ] = https://$domain/
-settings [ docrep_location ] = $BASE_WEB_DIR/adam/$school/docrep/
-settings [ 3party_wkhtmltopdf ] = /usr/local/bin/wkhtmltopdf.sh
-settings [ 3party_wkhtmltopdf_arg ] = --zoom 1.25
-EOF
+TEMPLATES_DIR="$(dirname "$(readlink -f "$0")")/../templates"
+render_template "$TEMPLATES_DIR/school-config.ini" \
+    "DB_HOST=$db_host" "DB_NAME=$db_name" "DB_USER=$db_user" "DB_PASS=$db_pass" \
+    "LIVE_DIR=$BASE_APP_DIR" "DOMAIN=$domain" "WEB_DATA_DIR=$BASE_WEB_DIR" "SCHOOL=$school" \
+    > "$temp_config" || error_exit "Could not write the configuration from $TEMPLATES_DIR/school-config.ini."
 
 config_file="$CONFIGS_DIR/config.$domain.ini"
 
@@ -262,20 +248,9 @@ if [[ -n "$origin_name" ]]; then
     server_alias_line="ServerAlias $origin_name"
 fi
 
-cat << EOF > "$apache_conf"
-<VirtualHost *:80>
-    ServerName $domain
-    $server_alias_line
-    DocumentRoot "$BASE_APP_DIR"
-    <Directory "$BASE_APP_DIR">
-        Options FollowSymLinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-    ErrorLog \${APACHE_LOG_DIR}/$domain-error.log
-    CustomLog \${APACHE_LOG_DIR}/$domain-access.log combined
-</VirtualHost>
-EOF
+render_template "$TEMPLATES_DIR/apache-vhost.conf" \
+    "DOMAIN=$domain" "SERVER_ALIAS_LINE=$server_alias_line" "LIVE_DIR=$BASE_APP_DIR" \
+    > "$apache_conf" || error_exit "Could not write $apache_conf from $TEMPLATES_DIR/apache-vhost.conf."
 
 if ! a2ensite "$domain.conf" > /dev/null; then
     log "Warning: a2ensite issue. Please check manually."

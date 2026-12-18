@@ -1,0 +1,9 @@
+{{LOG_FILE}} {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0664 root deployers
+}

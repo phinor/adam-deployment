@@ -18,7 +18,7 @@ set_release_paths ()
     CURRENT_VERSION_FILE="$APP_BASE_DIR/current.txt"
     # Created by an admin to pause all deployments.
     MANUAL_LOCK_FILE="$APP_BASE_DIR/deploy.lock"
-    # Held with flock while a deployment runs; new_school.sh and the move scripts take it too.
+    # Held with flock while a deployment runs; provision/new-school.sh and the move scripts take it too.
     AUTO_LOCK_FILE="$APP_BASE_DIR/deploy.mutex"
     # The GitHub API; the tests point it at a stub.
     GITHUB_API_URL="${GITHUB_API_URL:-https://api.github.com}"

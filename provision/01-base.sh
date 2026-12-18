@@ -92,5 +92,5 @@ systemctl restart ssh.socket
 echo
 echo "✅ Base setup complete!"
 echo "SSH is now on port $sshport."
-echo "You can now run install_web.sh to set up the stack."
+echo "You can now run provision/02-web.sh to set up the stack."
 echo "REBOOT recommended."

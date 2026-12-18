@@ -77,12 +77,12 @@ follow_deploy_branch ()
     fi
 }
 
-# check_drift: warns when root-owned files installed by install.sh differ from this clone. The
+# check_drift: warns when root-owned files installed by provision/04-deploy-agent.sh differ from this clone. The
 # deploy user cannot repair them; re-running the installer as root does.
 check_drift ()
 {
-    local installed="${OPCACHE_SCRIPT_INSTALLED:-/usr/local/bin/reset_opcache.sh}" source="$SCRIPT_DIR/reset_opcache.sh"
-    local fix="Fix: sudo $SCRIPT_DIR/install.sh"
+    local installed="${OPCACHE_SCRIPT_INSTALLED:-/usr/local/bin/reset_opcache.sh}" source="$SCRIPT_DIR/tools/reset_opcache.sh"
+    local fix="Fix: sudo $SCRIPT_DIR/provision/04-deploy-agent.sh"
 
     if [ -f "$source" ] && ! cmp -s "$installed" "$source"; then
         echo "Warning: $installed differs from $source. $fix"

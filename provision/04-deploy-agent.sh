@@ -1,133 +1,178 @@
 #!/bin/bash
-# This script automates the full setup for the ADAM deployment system.
+# Sets up the deployment agent on a web server: deploy.conf, the GitHub token, jq and cachetool,
+# the OPcache reset wrapper and its sudoers rule, the deployment log and its rotation, and the
+# cron line that runs deploy.sh every five minutes.
+#
+# Usage: sudo provision/04-deploy-agent.sh      (from the deploy user's clone of these scripts)
+#
+# Safe to run again: it is also the repair for what deploy.sh reports as drift. It keeps an
+# existing deploy.conf and token, asks only for what is missing, and never changes the ownership
+# of files under APP_BASE_DIR (configs/ has the web server's group, which the deploy user's group
+# would replace).
 
-# Exit immediately if any command fails
-set -e
+set -euo pipefail
 
-# --- Helper Functions for Colored Output ---
-info() { echo -e "\033[34m[INFO]\033[0m $1"; }
-success() { echo -e "\033[32m[SUCCESS]\033[0m $1"; }
-error() { echo -e "\033[31m[ERROR]\033[0m $1"; } >&2
-prompt() { read -r -p "$(echo -e "\033[33m[PROMPT]\033[0m $1: ")"; }
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+CLONE_DIR=$(readlink -f "$SCRIPT_DIR/..")
+TEMPLATES_DIR="$CLONE_DIR/templates"
 
-# deploy.conf is read with config_value: values are taken as written, never run.
-# shellcheck source=lib/config.sh
-source "$(dirname "$(readlink -f "$0")")/lib/config.sh"
+# cachetool clears OPcache through PHP-FPM's socket. Pinned, with its checksum; 12.x needs PHP 8.4.
+CACHETOOL_VERSION="12.0.0"
+CACHETOOL_SHA256="4bd3df7435a47cf1034d0d6385f4d32e1da18e08acbe3894fb10e511414dba9d"
 
-# --- 1. Check for Root and Gather Information ---
-if [ "$EUID" -ne 0 ]; then
-  error "This script must be run as root. Please use 'sudo ./install.sh'"
-  exit 1
-fi
+# shellcheck source=lib/common.sh
+source "$CLONE_DIR/lib/common.sh"
 
-info "Starting ADAM Deployment Setup..."
-
-DEFAULT_USER=${SUDO_USER:-$(whoami)}
-prompt "Enter the username that will run the cron job (e.g., $DEFAULT_USER)"
-DEPLOY_USER=${REPLY:-$DEFAULT_USER}
-
-prompt "Enter the full path to the deployment scripts directory (e.g., /home/$DEPLOY_USER/deploy)"
-DEPLOY_DIR=${REPLY:-/home/$DEPLOY_USER/deploy}
-
-prompt "Enter your GitHub repository in 'owner/repo' format (e.g., phinor/adam)"
-GITHUB_REPO=${REPLY:-phinor/adam}
-
-prompt "Enter the application's base directory (e.g., /var/www/adam)"
-APP_BASE_DIR=${REPLY:-/var/www/adam}
-
-prompt "Enter your GitHub Personal Access Token (PAT)"
-GITHUB_TOKEN=${REPLY}
-
-# --- 2. Place Scripts and Create Configuration ---
-info "Placing scripts and creating configuration..."
-cp deploy.dist.conf "$DEPLOY_DIR/deploy.conf"
-
-# Update the deploy.conf file with user-provided values
-sed -i "s|GITHUB_REPO=.*|GITHUB_REPO=\"$GITHUB_REPO\"|" "$DEPLOY_DIR/deploy.conf"
-sed -i "s|TOKEN_PATH=.*|TOKEN_PATH=\"/home/$DEPLOY_USER/.github_token\"|" "$DEPLOY_DIR/deploy.conf"
-sed -i "s|APP_BASE_DIR=.*|APP_BASE_DIR=\"$APP_BASE_DIR\"|" "$DEPLOY_DIR/deploy.conf"
-
-# Store the PAT securely
-TOKEN_FILE="/home/$DEPLOY_USER/.github_token"
-echo "$GITHUB_TOKEN" > "$TOKEN_FILE"
-chown "$DEPLOY_USER:$DEPLOY_USER" "$TOKEN_FILE"
-chmod 600 "$TOKEN_FILE"
-success "Configuration created at $DEPLOY_DIR/deploy.conf"
-
-# Optional keys fall back to the values these scripts have always used.
-FPM_USER=$(config_value "$DEPLOY_DIR/deploy.conf" FPM_USER) || FPM_USER=""
-FPM_USER="${FPM_USER:-www-data}"
-LOG_PATH=$(config_value "$DEPLOY_DIR/deploy.conf" DEPLOY_LOG_FILE) || LOG_PATH=""
-LOG_PATH="${LOG_PATH:-/var/log/deployment.log}"
-
-# --- 3. Set Permissions and Install Dependencies ---
-info "Setting script permissions and installing cachetool..."
-chmod +x "$DEPLOY_DIR/deploy.sh"
-chmod +x "$DEPLOY_DIR/reset_opcache.sh"
-
-info "Creating deploy directory and setting ownership"
-mkdir -p "$APP_BASE_DIR"
-chown -R "$DEPLOY_USER:$DEPLOY_USER" "$APP_BASE_DIR"
-
-info "Setting ownership on script files"
-chown -R "$DEPLOY_USER:$DEPLOY_USER" "$DEPLOY_DIR"
-
-curl -sL https://github.com/gordalina/cachetool/releases/latest/download/cachetool.phar -o /usr/local/bin/cachetool
-chmod +x /usr/local/bin/cachetool
-success "cachetool installed."
-
-# Copy wrapper script to a system path
-cp "$DEPLOY_DIR/reset_opcache.sh" /usr/local/bin/reset_opcache.sh
-chmod +x /usr/local/bin/reset_opcache.sh
-success "OPcache reset wrapper installed."
-
-# install JQ
-apt update
-apt install jq
-success "JQ has been installed"
-
-# --- 4. Configure Sudo and Logging ---
-info "Configuring passwordless sudo for cachetool..."
-cat << EOF > /etc/sudoers.d/deploy-user-cachetool
-# Allow the deployment user to reset OPcache as $FPM_USER without a password
-$DEPLOY_USER ALL=($FPM_USER) NOPASSWD: /usr/local/bin/reset_opcache.sh
-EOF
-chmod 0440 /etc/sudoers.d/deploy-user-cachetool
-success "Sudoers rule created."
-
-info "Configuring log file and rotation..."
-groupadd -f deployers
-usermod -aG deployers "$DEPLOY_USER"
-
-touch "$LOG_PATH"
-chown "root:deployers" "$LOG_PATH"
-chmod g+w "$LOG_PATH"
-
-cat << EOF > /etc/logrotate.d/adam-deployment
-$LOG_PATH {
-    daily
-    rotate 7
-    missingok
-    notifempty
-    compress
-    delaycompress
-    create 0664 root deployers
+info () { echo -e "\033[34m[INFO]\033[0m $1"; }
+success () { echo -e "\033[32m[SUCCESS]\033[0m $1"; }
+die () { echo -e "\033[31m[ERROR]\033[0m $1" >&2; exit 1; }
+# ask <question> <default>: prints the answer, or the default when the answer is empty.
+ask ()
+{
+    local answer
+    read -r -p "$(echo -e "\033[33m[PROMPT]\033[0m $1 [$2]: ")" answer
+    echo "${answer:-$2}"
 }
-EOF
-success "Log file and rotation configured."
 
-# --- 5. Schedule the Cron Job ---
-info "Scheduling the cron job for user '$DEPLOY_USER'..."
-CRON_COMMAND="*/5 * * * * cd $DEPLOY_DIR && git pull && ./deploy.sh >> $LOG_PATH 2>&1"
-CRON_JOB_EXISTS=$(crontab -u "$DEPLOY_USER" -l 2>/dev/null | grep -F "$DEPLOY_DIR/deploy.sh" | grep -v '^\s*#' || true)
+main ()
+{
+    [ "$EUID" -eq 0 ] || die "Run this as root: sudo $0"
 
-if [ -n "$CRON_JOB_EXISTS" ]; then
-    info "Cron job already exists. Skipping."
-else
-    (crontab -u "$DEPLOY_USER" -l 2>/dev/null || true; echo "$CRON_COMMAND") | crontab -u "$DEPLOY_USER" -
-    success "Cron job created."
-fi
+    info "Setting up the ADAM deployment agent in $CLONE_DIR..."
+    DEPLOY_USER=$(stat -c %U "$CLONE_DIR")
+    [ "$DEPLOY_USER" != "root" ] || die "$CLONE_DIR belongs to root. Clone these scripts as the deploy user."
+    info "The deploy user is $DEPLOY_USER, the owner of this clone."
 
-echo ""
-success "ADAM Deployment setup is complete!"
-info "Please log out and log back in for group changes to take effect for user '$DEPLOY_USER'."
+    write_deploy_conf
+    write_token
+    install_packages
+    install_opcache_reset
+    write_sudoers_rule
+    set_up_log
+    install_cron_line
+
+    echo
+    success "The deployment agent is set up. deploy.sh runs every five minutes as $DEPLOY_USER."
+    info "Log out and back in for $DEPLOY_USER's new group (deployers) to take effect."
+}
+
+# write_deploy_conf: creates deploy.conf from deploy.dist.conf when there is none, then reads the
+# values the rest of this script needs.
+write_deploy_conf ()
+{
+    local conf="$CLONE_DIR/deploy.conf" repo base
+    if [ -f "$conf" ]; then
+        info "Keeping the existing $conf."
+    else
+        repo=$(ask "GitHub repository (owner/repo)" "phinor/adam")
+        base=$(ask "Application base directory" "/var/www/adam")
+        sed -e "s|^GITHUB_REPO=.*|GITHUB_REPO=\"$repo\"|" \
+            -e "s|^TOKEN_PATH=.*|TOKEN_PATH=\"/home/$DEPLOY_USER/.github_token\"|" \
+            -e "s|^APP_BASE_DIR=.*|APP_BASE_DIR=\"$base\"|" \
+            "$CLONE_DIR/deploy.dist.conf" > "$conf"
+        chown "$DEPLOY_USER:" "$conf"
+        chmod 640 "$conf"
+        success "Created $conf."
+    fi
+
+    TOKEN_PATH=$(config_value "$conf" TOKEN_PATH) || die "TOKEN_PATH is not set in $conf."
+    APP_BASE_DIR=$(config_value "$conf" APP_BASE_DIR) || die "APP_BASE_DIR is not set in $conf."
+    FPM_USER=$(config_value "$conf" FPM_USER) || FPM_USER=""
+    FPM_USER="${FPM_USER:-www-data}"
+    LOG_PATH=$(config_value "$conf" DEPLOY_LOG_FILE) || LOG_PATH=""
+    LOG_PATH="${LOG_PATH:-/var/log/deployment.log}"
+    id "$FPM_USER" > /dev/null 2>&1 || die "FPM_USER '$FPM_USER' in $conf is not a user on this server."
+
+    if [ ! -d "$APP_BASE_DIR" ]; then
+        mkdir -p "$APP_BASE_DIR"
+        chown "$DEPLOY_USER:" "$APP_BASE_DIR"
+        success "Created $APP_BASE_DIR."
+    fi
+}
+
+# write_token: asks for the GitHub token only when the file is missing or empty. The answer is
+# not shown as it is typed.
+write_token ()
+{
+    local token
+    if [ -s "$TOKEN_PATH" ]; then
+        info "Keeping the existing GitHub token in $TOKEN_PATH."
+    else
+        read -r -s -p "$(echo -e "\033[33m[PROMPT]\033[0m GitHub personal access token: ")" token
+        echo
+        [ -n "$token" ] || die "No token given."
+        ( umask 077; printf '%s\n' "$token" > "$TOKEN_PATH" )
+        success "Token saved in $TOKEN_PATH."
+    fi
+    chown "$DEPLOY_USER:" "$TOKEN_PATH"
+    chmod 600 "$TOKEN_PATH"
+}
+
+install_packages ()
+{
+    if ! command -v jq > /dev/null; then
+        info "Installing jq..."
+        apt-get update -q
+        apt-get install -y -q jq
+    fi
+
+    local tmp
+    if [ -x /usr/local/bin/cachetool ] && echo "$CACHETOOL_SHA256  /usr/local/bin/cachetool" | sha256sum -c --quiet - 2> /dev/null; then
+        info "cachetool $CACHETOOL_VERSION is installed."
+    else
+        info "Installing cachetool $CACHETOOL_VERSION..."
+        tmp=$(mktemp)
+        curl -fsSL -o "$tmp" "https://github.com/gordalina/cachetool/releases/download/$CACHETOOL_VERSION/cachetool.phar" \
+            || { rm -f "$tmp"; die "Could not download cachetool."; }
+        echo "$CACHETOOL_SHA256  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; die "cachetool's checksum does not match."; }
+        install -m 0755 "$tmp" /usr/local/bin/cachetool
+        rm -f "$tmp"
+        success "cachetool installed."
+    fi
+}
+
+# install_opcache_reset: the root-owned copy that the sudoers rule names. deploy.sh warns when it
+# differs from tools/reset_opcache.sh in the clone.
+install_opcache_reset ()
+{
+    install -m 0755 -o root -g root "$CLONE_DIR/tools/reset_opcache.sh" /usr/local/bin/reset_opcache.sh
+    success "Installed /usr/local/bin/reset_opcache.sh."
+}
+
+write_sudoers_rule ()
+{
+    local tmp
+    tmp=$(mktemp)
+    render_template "$TEMPLATES_DIR/sudoers-opcache" "DEPLOY_USER=$DEPLOY_USER" "FPM_USER=$FPM_USER" > "$tmp"
+    visudo -cf "$tmp" > /dev/null || { rm -f "$tmp"; die "The sudoers rule did not pass visudo -c."; }
+    install -m 0440 -o root -g root "$tmp" /etc/sudoers.d/deploy-user-cachetool
+    rm -f "$tmp"
+    success "Sudoers rule: $DEPLOY_USER may reset OPcache as $FPM_USER."
+}
+
+set_up_log ()
+{
+    groupadd -f deployers
+    usermod -aG deployers "$DEPLOY_USER"
+    touch "$LOG_PATH"
+    chown root:deployers "$LOG_PATH"
+    chmod 664 "$LOG_PATH"
+    render_template "$TEMPLATES_DIR/logrotate-deployment" "LOG_FILE=$LOG_PATH" > /etc/logrotate.d/adam-deployment
+    success "Log $LOG_PATH, rotated daily."
+}
+
+# install_cron_line: adds the line unless a line already runs this clone's deploy.sh.
+install_cron_line ()
+{
+    local line="*/5 * * * * cd $CLONE_DIR && git pull && ./deploy.sh >> $LOG_PATH 2>&1" current
+    current=$(crontab -u "$DEPLOY_USER" -l 2> /dev/null || true)
+    if grep -qF "cd $CLONE_DIR && " < <(grep -v '^[[:space:]]*#' <<< "$current"); then
+        info "$DEPLOY_USER's crontab already runs deploy.sh from $CLONE_DIR."
+    else
+        printf '%s\n%s\n' "$current" "$line" | sed '/^$/d' | crontab -u "$DEPLOY_USER" -
+        success "Cron line added for $DEPLOY_USER."
+    fi
+    chown -R "$DEPLOY_USER:" "$CLONE_DIR"
+}
+
+main "$@"
