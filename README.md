@@ -59,6 +59,15 @@ rollback therefore keeps the current configuration, and a deployment never loses
 - The folder is created owned by the deploy user, group `FPM_GROUP` (`www-data` unless `deploy.conf` says otherwise),
   mode `2750`. The files hold database passwords.
 
+### Prebuilt releases
+
+ADAM's release workflow attaches a build to each release: `adam-<tag>.tar.gz`, with `vendor/` already installed, and
+its checksum, `adam-<tag>.tar.gz.sha256`. A server installs the build when the release has one, and refuses it if
+the checksum differs or `vendor/autoload.php` is missing; it does not then fall back to GitHub's tarball. A release
+without a build is installed as before, from GitHub's tarball with `composer install`. Once every release has had a
+build for two weeks, `REQUIRE_BUILD=1` in `deploy.sh` refuses a release without one, and servers no longer need
+Composer or Packagist to deploy.
+
 ### New GitHub Personal Access Token
 
 If the token expires or is invalidated, create a new one and update the value in `/home/<user>/.github_token`.

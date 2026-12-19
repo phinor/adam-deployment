@@ -14,9 +14,11 @@ CLONE_DIR=$(readlink -f "$(dirname "$(readlink -f "$0")")/..")
 # lib/release.sh and lib/clone.sh call this SCRIPT_DIR, after deploy.sh's.
 # shellcheck disable=SC2034
 SCRIPT_DIR="$CLONE_DIR"
-# Set to 1 once every release carries a secrets.ini asset (as in deploy.sh).
+# Set to 1 as in deploy.sh, once every release carries a secrets.ini asset or a build.
 # shellcheck disable=SC2034
 REQUIRE_SECRETS=0
+# shellcheck disable=SC2034
+REQUIRE_BUILD=0
 
 for lib in config.sh status.sh report.sh clone.sh configs.sh secrets.sh maintenance.sh release.sh; do
     # shellcheck source=/dev/null
