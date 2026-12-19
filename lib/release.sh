@@ -32,75 +32,175 @@ run_step ()
     "$@"
 }
 
-# exit_if_manually_locked: ends the run, successfully, while deploy.lock exists.
-exit_if_manually_locked ()
+# is_manually_locked: exit 0 while deploy.lock exists.
+is_manually_locked ()
 {
-    if [ -f "$MANUAL_LOCK_FILE" ]; then
-        echo "Deployment is MANUALLY locked (found $MANUAL_LOCK_FILE). Aborting."
-        exit 0
-    fi
+    [ -f "$MANUAL_LOCK_FILE" ]
 }
 
-# with_deploy_mutex <command...>: runs the command in a subshell holding deploy.mutex, records the
-# outcome in deploy-status, reports a failure to BugSnag, and exits: 0 when it succeeded, 99 when
-# another run holds the mutex, otherwise the command's exit code.
-with_deploy_mutex ()
+# How often a run asks GitHub. Cron starts deploy.sh every five minutes, so five checks a minute
+# apart reach a new release within about a minute without changing the crontab line. The mutex is
+# held for each check, never while waiting, so new-school.sh and the move scripts are not kept
+# waiting for a whole run.
+DEPLOY_CHECKS_PER_RUN="${DEPLOY_CHECKS_PER_RUN:-5}"
+DEPLOY_CHECK_INTERVAL="${DEPLOY_CHECK_INTERVAL:-60}"
+
+# run_checks: checks up to DEPLOY_CHECKS_PER_RUN times, and exits with the outcome: 0 when deployed,
+# current, backing off or manually locked; 99 when another run holds the mutex; otherwise the
+# failing step's exit code. It stops once it has deployed or failed.
+run_checks ()
 {
-    local rc tee_pid result
-    # This run's output, current step and target release, for the failure report. Each run has
+    local start check rc next
+    start=$(date +%s)
+    for ((check = 1; check <= DEPLOY_CHECKS_PER_RUN; check++)); do
+        if is_manually_locked; then
+            # Said once a run, not once a check.
+            [ "$check" -gt 1 ] || echo "Deployment is MANUALLY locked (found $MANUAL_LOCK_FILE). Aborting."
+            exit 0
+        fi
+
+        # A plain call with errexit off, not `run_check || rc=$?`: under ||, Bash would ignore
+        # errexit even in the subshell that runs the steps.
+        set +e
+        run_check
+        rc=$?
+        set -e
+        if [ "$rc" -ne 0 ] || [ "$CHECK_RESULT" = "deployed" ]; then
+            exit "$rc"
+        fi
+
+        next=$((start + check * DEPLOY_CHECK_INTERVAL))
+        # The next cron run takes over from here.
+        [ "$check" -lt "$DEPLOY_CHECKS_PER_RUN" ] || break
+        [ "$next" -gt "$(date +%s)" ] || continue
+        sleep $((next - $(date +%s)))
+    done
+    exit 0
+}
+
+# run_check: one check (and deployment, when there is something to deploy) in a subshell holding
+# deploy.mutex. Records the outcome in deploy-status, reports a failure to BugSnag, and returns 0,
+# 99 when another run holds the mutex, or the failing step's exit code. CHECK_RESULT is deployed,
+# current or backing-off after a success.
+#
+# A check that finds nothing to do writes nothing to the log: at one a minute, "already up to date"
+# would be 1,440 lines a day. Its time goes into deploy-status instead. Output is written as it
+# happens on a terminal (adam-deploy deploy), and otherwise held until the check ends.
+run_check ()
+{
+    local rc tee_pid live=0
+    [ ! -t 1 ] || live=1
+    [ "${DEPLOY_VERBOSE:-0}" != "1" ] || live=1
+    CHECK_RESULT=""
+    # This check's output, current step and target release, for the failure report. Each check has
     # its own folder, since a run that finds the mutex held must not touch the running one's.
     RUN_DIR=$(mktemp -d "$APP_BASE_DIR/.deploy-run.XXXXXX")
     : > "$RUN_DIR/output"
 
     # Not `( ... ) || rc=$?`: Bash ignores errexit inside the left side of ||, so a failing step
     # would not stop the deployment. errexit is off only while the subshell's status is taken.
-    # The output is copied to a file as well (cron sends it to the log, which cannot be read back
-    # by run), so a failure report can carry its last lines.
     set +e
-    (
-        set -e
-        flock -n -E 99 200
-        echo "Automatic lock acquired on $AUTO_LOCK_FILE. Proceeding with deployment."
-        # Folders left by a run that was killed; with the mutex held, none is in use.
-        find "$APP_BASE_DIR" -maxdepth 1 -name '.deploy-run.*' ! -path "$RUN_DIR" -exec rm -rf {} +
-        "$@"
-    ) 200> "$AUTO_LOCK_FILE" > >(tee -a "$RUN_DIR/output") 2>&1
-    rc=$?
-    tee_pid=$!
+    if [ "$live" -eq 1 ]; then
+        (
+            set -e
+            check_under_mutex
+        ) 200> "$AUTO_LOCK_FILE" > >(tee -a "$RUN_DIR/output") 2>&1
+        rc=$?
+        tee_pid=$!
+        wait "$tee_pid" 2> /dev/null
+    else
+        (
+            set -e
+            check_under_mutex
+        ) 200> "$AUTO_LOCK_FILE" >> "$RUN_DIR/output" 2>&1
+        rc=$?
+    fi
     set -e
-    wait "$tee_pid" 2> /dev/null || true
 
     if [ "$rc" -eq 99 ]; then
         rm -rf "$RUN_DIR"
         echo "Deployment is already in progress (another instance holds lock on $AUTO_LOCK_FILE). Aborting." >&2
-        exit 99
+        return 99
     fi
 
     if [ "$rc" -eq 0 ]; then
-        result=$(cat "$RUN_DIR/result" 2> /dev/null || echo deployed)
-        status_set last_run "$(date +%s)" result "$result" release "$(cat "$RUN_DIR/target" 2> /dev/null || true)" \
-            step "" exit_code "" || echo "Warning: could not write $(status_file)."
+        CHECK_RESULT=$(cat "$RUN_DIR/result" 2> /dev/null || echo deployed)
+        if [ "$CHECK_RESULT" = "deployed" ]; then
+            [ "$live" -eq 1 ] || cat "$RUN_DIR/output"
+            echo "Deployment finished and automatic lock released."
+            status_set last_run "$(date +%s)" last_check "$(date +%s)" result deployed \
+                release "$(cat "$RUN_DIR/target" 2> /dev/null || true)" step "" exit_code "" \
+                failed_release "" failures "" failed_at "" || echo "Warning: could not write $(status_file)."
+        elif [ "$CHECK_RESULT" = "current" ]; then
+            # Nothing happened, so nothing is written to the log.
+            status_set last_check "$(date +%s)" result current release "$(cat "$RUN_DIR/target" 2> /dev/null || true)" \
+                step "" exit_code "" || true
+        else
+            # Backing off: the failure stays the last result.
+            status_set last_check "$(date +%s)" || true
+        fi
         rm -rf "$RUN_DIR"
-        echo "Deployment finished and automatic lock released."
-        exit 0
+        return 0
     fi
 
+    [ "$live" -eq 1 ] || cat "$RUN_DIR/output"
     echo "Deployment FAILED with exit code $rc. Automatic lock released." >&2
     record_failure "$rc"
     rm -rf "$RUN_DIR"
-    exit "$rc"
+    return "$rc"
 }
 
-# record_failure <exit-code>: writes the failure to deploy-status and reports it.
+# check_under_mutex: the body of a check, in run_check's subshell.
+check_under_mutex ()
+{
+    flock -n -E 99 200
+    echo "Automatic lock acquired on $AUTO_LOCK_FILE. Proceeding with deployment."
+    # Folders left by a run that was killed; with the mutex held, none is in use.
+    find "$APP_BASE_DIR" -maxdepth 1 -name '.deploy-run.*' ! -path "$RUN_DIR" -exec rm -rf {} +
+    deploy_latest_release
+}
+
+# record_failure <exit-code>: writes the failure to deploy-status (with the count the back-off
+# uses) and reports it.
 record_failure ()
 {
-    local rc="$1" step target
+    local rc="$1" step target failures=1 before
     step=$(cat "$RUN_DIR/step" 2> /dev/null || echo "start")
     target=$(cat "$RUN_DIR/target" 2> /dev/null || true)
-    status_set last_run "$(date +%s)" result failed release "$target" step "$step" exit_code "$rc" \
+    if [ -n "$target" ] && [ "$(status_get failed_release)" = "$target" ]; then
+        before=$(status_get failures)
+        [[ "$before" =~ ^[0-9]+$ ]] || before=0
+        failures=$((before + 1))
+    fi
+    status_set last_run "$(date +%s)" last_check "$(date +%s)" result failed release "$target" step "$step" \
+        exit_code "$rc" failed_release "$target" failures "$failures" failed_at "$(date +%s)" \
         || echo "Warning: could not write $(status_file)."
     report_failure DeploymentFailed "$step" "Deployment failed in step '$step' (exit code $rc)" \
         "$target" "$RUN_DIR/output"
+}
+
+# backoff_minutes <failures>: how long to wait before trying a failed release again.
+backoff_minutes ()
+{
+    case "$1" in
+        1) echo 5 ;;
+        2) echo 10 ;;
+        3) echo 20 ;;
+        *) echo 60 ;;
+    esac
+}
+
+# backing_off <release>: exit 0 while a release that failed is waiting to be tried again. A new
+# release, or DEPLOY_NOW=1 (adam-deploy deploy), tries at once.
+backing_off ()
+{
+    local failures at
+    [ "${DEPLOY_NOW:-0}" != "1" ] || return 1
+    [ "$(status_get failed_release)" = "$1" ] || return 1
+    failures=$(status_get failures)
+    at=$(status_get failed_at)
+    [[ "$failures" =~ ^[0-9]+$ ]] && [[ "$at" =~ ^[0-9]+$ ]] || return 1
+    [ $(($(date +%s) - at)) -lt $(($(backoff_minutes "$failures") * 60)) ]
 }
 
 # deploy_latest_release: the whole deployment, run under the mutex.
@@ -120,6 +220,11 @@ deploy_latest_release ()
     if [ "$LATEST_HASH" == "$current_hash" ]; then
         echo "Application is already up to date (Version: $current_hash)."
         echo current > "$RUN_DIR/result"
+        exit 0
+    fi
+    if backing_off "$LATEST_HASH"; then
+        echo "Release $LATEST_HASH failed $(status_get failures) time(s); waiting before trying it again."
+        echo backing-off > "$RUN_DIR/result"
         exit 0
     fi
     echo "Target version detected: '$LATEST_HASH'. Current live version is '$current_hash'."
@@ -159,15 +264,51 @@ read_github_token ()
 # fetch_latest_release: LATEST_RELEASE_INFO (the API's JSON), TARBALL_URL and LATEST_HASH (the
 # release's tag, which is the commit's short hash). Whatever /releases/latest names is installed,
 # even an older release: deleting a release on GitHub is how the fleet is rolled back.
+#
+# The last answer and its ETag are kept in release-cache/, and each request sends If-None-Match. A
+# 304 (which GitHub does not count against the rate limit) means the answer is unchanged, so the
+# kept copy is used and the hash check runs exactly as after a 200: if the last attempt at this
+# release failed, that is what tries it again. A 200 does not mean a new release either (the
+# answer holds download counts), which is why the hash check stays.
 fetch_latest_release ()
 {
     local api_url="$GITHUB_API_URL/repos/${GITHUB_REPO}/releases/latest"
+    local cache="$APP_BASE_DIR/release-cache" code etag
+    local -a conditional=()
+
+    mkdir -p "$cache"
+    if [ -s "$cache/etag" ] && [ -s "$cache/latest.json" ]; then
+        conditional=(-H "If-None-Match: $(cat "$cache/etag")")
+    fi
 
     echo "Fetching latest release info from GitHub..."
-    LATEST_RELEASE_INFO=$(curl -s -L \
+    code=$(curl -s -L -D "$RUN_DIR/headers" -o "$RUN_DIR/latest.json" -w '%{http_code}' \
         -H "Accept: application/vnd.github+json" \
         -H "Authorization: Bearer $GH_TOKEN" \
-        "$api_url")
+        "${conditional[@]}" \
+        "$api_url") || code="000"
+
+    case "$code" in
+        304)
+            LATEST_RELEASE_INFO=$(cat "$cache/latest.json")
+            ;;
+        200)
+            LATEST_RELEASE_INFO=$(cat "$RUN_DIR/latest.json")
+            cp "$RUN_DIR/latest.json" "$cache/latest.json.tmp" && mv -f "$cache/latest.json.tmp" "$cache/latest.json"
+            etag=$(awk 'tolower($1) == "etag:" { sub(/\r$/, ""); $1 = ""; sub(/^ /, ""); value = $0 } END { print value }' "$RUN_DIR/headers")
+            if [ -n "$etag" ]; then
+                printf '%s\n' "$etag" > "$cache/etag"
+            else
+                rm -f "$cache/etag"
+            fi
+            ;;
+        *)
+            echo "Error: GitHub answered the release check with HTTP $code. Aborting."
+            echo "Dumping API response for debugging:" >&2
+            cat "$RUN_DIR/latest.json" >&2 2> /dev/null || true
+            exit 1
+            ;;
+    esac
 
     TARBALL_URL=$(echo "$LATEST_RELEASE_INFO" | jq -r '.tarball_url')
     if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" == "null" ]; then

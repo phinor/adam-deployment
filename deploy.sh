@@ -2,8 +2,12 @@
 # Deploys the latest ADAM release. Cron runs it every five minutes as the deploy user:
 #   cd <clone> && git pull && ./deploy.sh >> /var/log/deployment.log 2>&1
 #
-# Exit codes: 0 when deployed, already current or manually locked; 99 when another run holds
-# deploy.mutex; otherwise the failing step's code. The steps are in lib/release.sh.
+# Each run checks GitHub up to five times, a minute apart (run_checks). A check that finds nothing
+# to do writes nothing to the log; deploy-status records it.
+#
+# Exit codes: 0 when deployed, already current, backing off a failed release or manually locked; 99
+# when another run holds deploy.mutex; otherwise the failing step's code. The steps are in
+# lib/release.sh.
 #
 # Only function definitions come before the last line, `main "$@"`: Bash reads a script as it runs
 # it, and git pull may replace this file under a running process.
@@ -42,8 +46,7 @@ main ()
     if check_clone; then
         follow_deploy_branch
     fi
-    exit_if_manually_locked
-    with_deploy_mutex deploy_latest_release
+    run_checks
 }
 
 main "$@"
