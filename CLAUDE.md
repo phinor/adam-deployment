@@ -8,7 +8,7 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 
 ## Repository Structure
 
-- **`deploy.sh`** — Main deployment orchestrator (cron-driven). Loads `lib/`, then `main "$@"` as its last line (git pull may replace the file under a running process). The steps are in `lib/release.sh`: fetch latest GitHub release, download the release's build (`adam-<tag>.tar.gz`, checked against its `.sha256`, `vendor/` included) or, when it has none, GitHub's tarball and `composer install` (`REQUIRE_BUILD=1` in `deploy.sh` refuses a release without a build), atomic symlink swap, OPcache reset, prune. Before the lock check it warns about (and reports) a stale clone and follows `DEPLOY_BRANCH`. Each run checks GitHub up to five times, a minute apart (`run_checks`), holding `deploy.mutex` only during a check, and stops once it has deployed or failed. The check sends the cached ETag (`$APP_BASE_DIR/release-cache/`); a 304 reuses the cached answer and still goes through the hash check, which is what retries a failed release. A check with nothing to do writes nothing to the log, only `last_check` in `$APP_BASE_DIR/deploy-status`. A failed release is retried after 5, 10, 20, then every 60 minutes (`DEPLOY_NOW=1`, set by `adam-deploy deploy`, skips that). A failure is reported to BugSnag once a day per step and release. Exit codes: 0 deployed/current/backing off/manually locked, 99 another run holds `deploy.mutex`, otherwise the failing step's.
+- **`deploy.sh`** — Main deployment orchestrator (cron-driven). Loads `lib/`, then `main "$@"` as its last line (git pull may replace the file under a running process). The steps are in `lib/release.sh`: fetch latest GitHub release, download the release's build (`adam-<tag>.tar.gz`, checked against its `.sha256`, `vendor/` included) or, when it has none, GitHub's tarball and `composer install` (`REQUIRE_BUILD=1` in `deploy.sh` refuses a release without a build), atomic symlink swap, OPcache reset, prune. Before the lock check it warns about (and reports) a stale clone and follows `DEPLOY_BRANCH`. Each run checks GitHub up to five times, a minute apart (`run_checks`), holding `deploy.mutex` only during a check, and stops once it has deployed or failed. The check sends the cached ETag (`$APP_BASE_DIR/release-cache/`); a 304 reuses the cached answer and still goes through the tag check, which is what retries a failed release. A check with nothing to do writes nothing to the log, only `last_check` in `$APP_BASE_DIR/deploy-status`. A failed release is retried after 5, 10, 20, then every 60 minutes (`DEPLOY_NOW=1`, set by `adam-deploy deploy`, skips that). A failure is reported to BugSnag once a day per step and release. Exit codes: 0 deployed/current/backing off/manually locked, 99 another run holds `deploy.mutex`, otherwise the failing step's.
 - **`provision/04-deploy-agent.sh`** (was `install.sh`) — Sets up the deployment agent: `deploy.conf`, the token (asked without echo), jq, cachetool (pinned version and SHA-256), `/usr/local/bin/reset_opcache.sh`, the sudoers rule, the log and its rotation, the cron line. Idempotent: re-running it is the repair for drift. It never chowns under `APP_BASE_DIR` (configs/ has the web server's group).
 - **`bin/adam-deploy`** — The operator's command: `status`, `lock`, `unlock`, `deploy`, `rollback`, `sync-configs`, `branch`, `tune`, `school:restore`. Commands are `noun:verb` when they act on something; each has a line in `COMMANDS` (help) and a `cmd_<name>` function (`:` and `-` become `_`). It refuses root except where the command needs it (`school:restore`, `tune apply`). Tested in `tests/deploy-test.sh`.
 - **`deploy.conf`** / **`deploy.dist.conf`** — Runtime config (gitignored) and its template. Key vars: `GITHUB_REPO`, `TOKEN_PATH`, `APP_BASE_DIR`, `KEEP_RELEASES`, `FPM_USER`. Optional, each defaulting to the value the scripts used before it existed: `WEB_DATA_DIR`, `FPM_GROUP`, `DEPLOY_LOG_FILE`, `DEPLOY_BRANCH`, `BUGSNAG_API_KEY` (see `lib/config.sh`). A script reads a path or user name from here, never writes it in again.
@@ -41,13 +41,13 @@ Cron (*/5) → git pull → deploy.sh
   2. Up to five checks, a minute apart, each:
   3. Check locks (deploy.lock = manual pause, deploy.mutex = flock race guard)
   4. Fetch latest release from GitHub API with If-None-Match (304 → cached answer)
-  5. Compare commit hash with current.txt → skip quietly if unchanged, or if a failed release is backing off
+  5. Compare the release's tag with current.txt → skip quietly if unchanged, or if a failed release is backing off
   5. Download the build adam-{tag}.tar.gz and check its .sha256 (or, with no build, GitHub's tarball)
-     → extract to releases/tmp-{hash}-{ts}/
+     → extract to releases/tmp-{tag}-{ts}/
   6. Copy non-configuration .ini files (secrets.ini) from previous release, fetch the release's secrets.ini asset
      (fetch-secrets.sh), run composer install (GitHub's tarball only), apply override/ files,
      link school configurations from configs/ (sync-configs.sh), run migrations
-  7. Atomic move to releases/{hash}/, refresh configuration links, symlink live → releases/{hash}/
+  7. Atomic move to releases/{tag}/, refresh configuration links, symlink live → releases/{tag}/
   8. Reset OPcache, update current.txt
   9. Prune old releases beyond KEEP_RELEASES
 ```
@@ -55,10 +55,10 @@ Cron (*/5) → git pull → deploy.sh
 Runtime directory layout at `$APP_BASE_DIR`:
 ```
 live/          → symlink to current release
-releases/     → versioned release directories (by commit hash)
+releases/     → versioned release directories (by release tag)
 override/      → site-specific file overrides copied into each release
 configs/       → school configuration files, linked into each release (never inside releases/: pruning would delete it)
-current.txt    → active commit hash
+current.txt    → active release tag
 deploy.mutex   → flock file
 deploy.lock    → touch to pause deployments
 ```
@@ -115,6 +115,9 @@ git ls-files -z '*.sh' 'bin/*' | xargs -0 shellcheck -x   # ShellCheck 0.12 (pip
 - PHP-FPM socket path is discovered dynamically, not hardcoded.
 - `tune.sh` reads ADAM application config files to detect local vs remote database and adjusts MySQL buffer pool allocation accordingly.
 - Timezone default is `Africa/Johannesburg`.
+- A release's tag is a CalVer number `YY.MM.n` (from ADAM's `create-release.yml`), or a short commit hash for older
+  releases. The scripts treat it as an opaque name: compared for equality with `current.txt`, used as the folder
+  name and in `adam-<tag>.tar.gz`. Never parse or order releases by it; order is by folder time (`ls -t`).
 
 ## Contract with ADAM core
 

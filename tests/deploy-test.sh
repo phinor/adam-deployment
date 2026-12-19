@@ -499,6 +499,23 @@ DEPLOY_NOW=1 deploy
 check "build not required: GitHub's tarball installed" equals "$(live_release)" "ddd9999"
 check "build not required: composer ran" contains "$WORK/fake.log" "composer install"
 
+# --- 21. A CalVer release (YY.MM.n) after hash-named ones: the tag is only a name ---
+make_build 26.12.1
+deploy
+check "calver: exits 0" equals "$RC" 0
+check "calver: live is the release" equals "$(live_release)" "26.12.1"
+check "calver: current.txt names it" equals "$(cat "$BASE/current.txt")" "26.12.1"
+check "calver: the release knows its version" equals "$(cat "$BASE/releases/26.12.1/includes/current.txt")" "26.12.1"
+check "calver: the build was installed" equals "$(cat "$BASE/releases/26.12.1/VERSION")" "26.12.1 build"
+deploy
+check "calver: unchanged the second time" lacks "$WORK/fake.log" "adam-26.12.1.tar.gz"
+make_build 26.12.2
+deploy
+check "calver: the next number deploys" equals "$(live_release)" "26.12.2"
+cli rollback 26.12.1 --yes
+check "calver: rollback by number" equals "$(live_release)" "26.12.1"
+cli unlock
+
 echo
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS test(s) failed."
