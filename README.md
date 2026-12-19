@@ -83,18 +83,39 @@ failing, when `/usr/local/bin/reset_opcache.sh` or the sudoers rule no longer ma
 uses its scripts. Set it back to `main` to stop. It chooses which deployment scripts run, not which ADAM release is
 installed.
 
+### The `adam-deploy` command
+
+`provision/04-deploy-agent.sh` links `bin/adam-deploy` as `/usr/local/bin/adam-deploy`. Run it as the deploy user,
+except where noted:
+
+| Command | Does |
+| --- | --- |
+| `adam-deploy status` | the live release, the latest on GitHub, the last run (and the step a failure stopped in), whether deployments are locked and why, the releases kept, and any stale-clone or drift warning |
+| `adam-deploy lock <reason>` | pauses deployments, recording the reason, who and when in `deploy.lock` |
+| `adam-deploy unlock` | resumes them, saying whose lock it was |
+| `adam-deploy deploy` | runs `deploy.sh` now, in the foreground |
+| `adam-deploy rollback [<release>] [--yes]` | makes the previous kept release (or the one named) live, then locks deployments, or the next run would deploy the newer release again. Code only: migrations stay applied. This is one server; delete the release on GitHub to roll back the whole fleet |
+| `adam-deploy sync-configs` | repairs the school configuration links in `live` |
+| `adam-deploy branch [<name>]` | shows or sets `DEPLOY_BRANCH` |
+| `adam-deploy tune [report\|apply\|revert]` | `tools/tune.sh` (`apply` and `revert` as root) |
+| `sudo adam-deploy school:restore <domain> <dump> [--yes]` | restores a backup into one school, with only that school closed (below) |
+
+`adam-deploy <command> --help` shows a command's arguments.
+
 ### Locking a release
 
-To lock a release and prevent the script from updating to newer versions, create a lock file `deploy.lock` in the
-deployment folder. Note that this file will block deployments indefinitely and the lock will need to be removed manually
-which can be done simply by removing the lock file.
+`adam-deploy lock <reason>` pauses deployments on a server until `adam-deploy unlock`. It writes `deploy.lock` in
+`APP_BASE_DIR`; a `deploy.lock` made with `touch` works the same way.
 
 ## Restoring a school's backup
 
 ```bash
-sudo ./restore-school-backup.sh school.adam.co.za /var/webdata/adam/school/backup/20261216_120420_adam_school.sql
-sudo ./restore-school-backup.sh school.adam.co.za backup.sql.gz --yes    # no question, unless the dump names another database
+sudo adam-deploy school:restore school.adam.co.za /var/webdata/adam/school/backup/20261216_120420_adam_school.sql
+sudo adam-deploy school:restore school.adam.co.za backup.sql.gz --yes    # no question, unless the dump names another database
 ```
+
+(`adam-deploy school:restore` runs `restore-school-backup.sh`, which takes the same arguments.) Only that school is
+closed; every other school on the server stays open.
 
 Run it as root on the server that holds the school's configuration, inside `tmux` or `screen`. It reads the database
 settings from `configs/config.<domain>.ini` (or `config.<first label>.ini`) and checks that it can log in before it

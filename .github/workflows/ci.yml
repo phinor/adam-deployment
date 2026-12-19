@@ -18,13 +18,13 @@ jobs:
 
       - name: No CRLF line endings in scripts
         run: |
-          if git ls-files -z '*.sh' | xargs -0 grep -l $'\r'; then
+          if git ls-files -z '*.sh' 'bin/*' | xargs -0 grep -l $'\r'; then
             echo "These scripts have CRLF line endings, which Bash cannot run." >&2
             exit 1
           fi
 
       - name: Syntax
-        run: git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+        run: git ls-files -z '*.sh' 'bin/*' | xargs -0 -n1 bash -n
 
       # Pinned: versions differ in what they report, and the runner's own copy changes with the image.
       - name: Install ShellCheck
@@ -33,7 +33,7 @@ jobs:
       - name: ShellCheck
         run: |
           shellcheck --version
-          git ls-files -z '*.sh' | xargs -0 shellcheck -x
+          git ls-files -z '*.sh' 'bin/*' | xargs -0 shellcheck -x
 
       - name: Tools the tests use
         run: |

@@ -92,7 +92,7 @@ on_exit ()
             echo ""
             echo "$DOMAIN is CLOSED (in maintenance mode) and stays closed."
             echo "Fix the cause, then run the same command again: it repeats the whole restore."
-            echo "To open the school without restoring: sudo -u www-data php $LIVE_DIR/adam maintenance:disable --config=$SCHOOL"
+            echo "To open the school without restoring: sudo -u $FPM_USER php $LIVE_DIR/adam maintenance:disable --config=$SCHOOL"
         } >&2
     fi
     exit "$rc"

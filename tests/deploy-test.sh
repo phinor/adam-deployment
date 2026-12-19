@@ -78,7 +78,7 @@ chmod +x "$WORK/bin/"*
 # --- The clone and the server ---
 CLONE="$WORK/clone"
 mkdir -p "$CLONE"
-cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/tools" "$ROOT/lib" "$CLONE/"
+cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/restore-school-backup.sh" "$ROOT/tools" "$ROOT/lib" "$ROOT/bin" "$CLONE/"
 cp "$ROOT/tools/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
 BASE="$WORK/base"
 echo "secret-token" > "$WORK/token"
@@ -124,6 +124,17 @@ deploy ()
 }
 
 live_release () { basename "$(readlink -f "$BASE/live")"; }
+
+# cli <args...>: runs bin/adam-deploy as deploy.sh is run; output in $WORK/out, exit code in $RC.
+cli ()
+{
+    : > "$WORK/fake.log"
+    (cd "$CLONE" && PATH="$WORK/bin:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_API="$WORK/api" \
+        FAKE_TARBALLS="$WORK/tarballs" FAKE_REPORTS="$WORK/reports" BUGSNAG_NOTIFY_URL="https://notify.test/" \
+        OPCACHE_SCRIPT_INSTALLED="$WORK/installed-reset_opcache.sh" \
+        bin/adam-deploy "$@") > "$WORK/out" 2>&1 < /dev/null
+    RC=$?
+}
 reports () { find "$WORK/reports" -name '*.json' | wc -l; }
 last_report () { find "$WORK/reports" -name '*.json' | sort | tail -n 1; }
 status () { awk -v key="$1" 'index($0, key "=") == 1 { v = substr($0, length(key) + 2) } END { print v }' "$BASE/deploy-status"; }
@@ -283,6 +294,77 @@ FAKE_SUDO_RULES="    (someone-else) NOPASSWD: $WORK/installed-reset_opcache.sh" 
 check "drift: a rule for another user is named" contains "$WORK/out" "no sudoers rule lets this user run"
 check "drift: an unchanged copy is not named" lacks "$WORK/out" "differs from"
 check "drift: never fails the run" equals "$RC" 0
+
+# --- 13. adam-deploy ---
+cli status
+check "status: exits 0" equals "$RC" 0
+check "status: names the live release" contains "$WORK/out" "Live release:     jjj0000"
+check "status: names the latest on GitHub" contains "$WORK/out" "Latest on GitHub: jjj0000"
+check "status: the last run" contains "$WORK/out" "deployed jjj0000"
+check "status: deployments running" contains "$WORK/out" "Deployments:      running"
+
+cli lock
+check "lock without a reason: refused" [ "$RC" -ne 0 ]
+cli lock testing a fix
+check "lock: exits 0" equals "$RC" 0
+check "lock: records the reason" contains "$BASE/deploy.lock" "reason=testing a fix"
+check "lock: records who" contains "$BASE/deploy.lock" "user=$(id -un)"
+cli status
+check "status: says locked, and why" contains "$WORK/out" "LOCKED reason=testing a fix"
+make_release kkk1111
+deploy
+check "lock: deploy.sh honours it" equals "$(live_release)" "jjj0000"
+cli unlock
+check "unlock: says whose lock it was" contains "$WORK/out" "user=$(id -un)"
+check "unlock: removes it" [ ! -e "$BASE/deploy.lock" ]
+
+cli deploy
+check "deploy: runs deploy.sh" equals "$(live_release)" "kkk1111"
+
+cli rollback jjj0000
+check "rollback without --yes and no answer: changes nothing" equals "$(live_release)" "kkk1111"
+cli rollback nosuch --yes
+check "rollback to a release not kept: refused" [ "$RC" -ne 0 ]
+cli rollback kkk1111 --yes
+check "rollback to the live release: refused" contains "$WORK/out" "already live"
+cli rollback --yes
+check "rollback: exits 0" equals "$RC" 0
+check "rollback: live is the previous release" equals "$(live_release)" "jjj0000"
+check "rollback: current.txt follows" equals "$(cat "$BASE/current.txt")" "jjj0000"
+check "rollback: caches cleared on it" contains "$WORK/fake.log" "php jjj0000 cache:clear --all-tenants"
+check "rollback: queue restarted" contains "$WORK/fake.log" "php jjj0000 queue:restart --all-tenants"
+check "rollback: warns about migrations" contains "$WORK/out" "Migrations the newer release applied stay applied"
+check "rollback: locks deployments" contains "$BASE/deploy.lock" "reason=rolled back from kkk1111"
+deploy
+check "rollback: the next run does not deploy kkk1111 again" equals "$(live_release)" "jjj0000"
+cli unlock
+
+rm "$BASE/live/config.school.test.ini"
+cli sync-configs
+check "sync-configs: exits 0" equals "$RC" 0
+check "sync-configs: repairs the link in live" [ -L "$BASE/live/config.school.test.ini" ]
+
+cli branch
+check "branch: shows main by default" equals "$(cat "$WORK/out")" "main"
+cli branch canary
+check "branch: sets it" contains "$CLONE/deploy.conf" 'DEPLOY_BRANCH="canary"'
+cli branch canary
+check "branch: set twice, written once" equals "$(grep -c '^DEPLOY_BRANCH=' "$CLONE/deploy.conf")" 1
+cli branch "bad..name"
+check "branch: refuses a bad name" [ "$RC" -ne 0 ]
+cli branch
+check "branch: shows it" equals "$(cat "$WORK/out")" "canary"
+
+cli rollback kkk1111
+check "rollback unanswered: says nothing changed" contains "$WORK/out" "Nothing changed."
+
+cli school:restore school.test /nonexistent.sql
+check "school:restore: hands over to restore-school-backup.sh" [ "$RC" -ne 0 ]
+
+cli frobnicate
+check "an unknown command: exits 1" equals "$RC" 1
+cli help
+check "help lists school:restore" contains "$WORK/out" "school:restore"
 
 echo
 if [ "$FAILS" -gt 0 ]; then

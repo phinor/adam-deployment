@@ -47,6 +47,7 @@ main ()
     write_token
     install_packages
     install_opcache_reset
+    link_command
     write_sudoers_rule
     set_up_log
     install_cron_line
@@ -137,6 +138,13 @@ install_opcache_reset ()
 {
     install -m 0755 -o root -g root "$CLONE_DIR/tools/reset_opcache.sh" /usr/local/bin/reset_opcache.sh
     success "Installed /usr/local/bin/reset_opcache.sh."
+}
+
+# link_command: adam-deploy on every user's PATH, and root's (sudo's secure_path has /usr/local/bin).
+link_command ()
+{
+    ln -sfn "$CLONE_DIR/bin/adam-deploy" /usr/local/bin/adam-deploy
+    success "Linked /usr/local/bin/adam-deploy."
 }
 
 write_sudoers_rule ()

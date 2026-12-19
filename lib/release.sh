@@ -317,3 +317,43 @@ validate_live_link ()
         exit 1
     fi
 }
+
+# previous_release: prints the name of the newest kept release other than the live one, or
+# nothing. Temporary build folders are not releases.
+previous_release ()
+{
+    local live dir
+    live=$(basename "$(readlink -f "$LIVE_LINK" 2> /dev/null)" 2> /dev/null || true)
+    # Release folders are named by commit hash, so ls is safe here.
+    # shellcheck disable=SC2012
+    ls -1t "$RELEASES_DIR" 2> /dev/null | while IFS= read -r dir; do
+        case "$dir" in tmp-*) continue ;; esac
+        [ "$dir" != "$live" ] || continue
+        [ -d "$RELEASES_DIR/$dir" ] || continue
+        echo "$dir"
+        break
+    done
+}
+
+# rollback_to <release>: activates a kept release, as a deployment would, then locks deployments
+# so the next run does not deploy the newer release again. Run under deploy.mutex.
+rollback_to ()
+{
+    local target="$1" from
+    from=$(cat "$CURRENT_VERSION_FILE" 2> /dev/null || true)
+
+    LATEST_HASH="$target"
+    NEW_RELEASE_PATH="$RELEASES_DIR/$target"
+    RESOLVED_LIVE_PATH=""
+    if [ -L "$LIVE_LINK" ] && [ -d "$(readlink -f "$LIVE_LINK")" ]; then
+        RESOLVED_LIVE_PATH="$(readlink -f "$LIVE_LINK")"
+    fi
+
+    # A newer release ran its migrations; the older code now runs against that schema.
+    echo "Rolling back from '$from' to '$target'. Migrations the newer release applied stay applied."
+    activate_release
+    validate_live_link
+    printf 'reason=rolled back from %s\nuser=%s\ntime=%s\n' "$from" "${SUDO_USER:-$(id -un)}" "$(date '+%Y-%m-%d %H:%M:%S')" \
+        > "$MANUAL_LOCK_FILE"
+    echo "Rolled back to $target. Deployments are locked (adam-deploy unlock resumes them)."
+}
