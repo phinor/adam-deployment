@@ -10,6 +10,10 @@ success() { echo -e "\033[32m[SUCCESS]\033[0m $1"; }
 error() { echo -e "\033[31m[ERROR]\033[0m $1"; } >&2
 prompt() { read -r -p "$(echo -e "\033[33m[PROMPT]\033[0m $1: ")"; }
 
+# deploy.conf is read with config_value: values are taken as written, never run.
+# shellcheck source=lib/config.sh
+source "$(dirname "$(readlink -f "$0")")/lib/config.sh"
+
 # --- 1. Check for Root and Gather Information ---
 if [ "$EUID" -ne 0 ]; then
   error "This script must be run as root. Please use 'sudo ./install.sh'"
@@ -50,6 +54,12 @@ chown "$DEPLOY_USER:$DEPLOY_USER" "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"
 success "Configuration created at $DEPLOY_DIR/deploy.conf"
 
+# Optional keys fall back to the values these scripts have always used.
+FPM_USER=$(config_value "$DEPLOY_DIR/deploy.conf" FPM_USER) || FPM_USER=""
+FPM_USER="${FPM_USER:-www-data}"
+LOG_PATH=$(config_value "$DEPLOY_DIR/deploy.conf" DEPLOY_LOG_FILE) || LOG_PATH=""
+LOG_PATH="${LOG_PATH:-/var/log/deployment.log}"
+
 # --- 3. Set Permissions and Install Dependencies ---
 info "Setting script permissions and installing cachetool..."
 chmod +x "$DEPLOY_DIR/deploy.sh"
@@ -79,8 +89,8 @@ success "JQ has been installed"
 # --- 4. Configure Sudo and Logging ---
 info "Configuring passwordless sudo for cachetool..."
 cat << EOF > /etc/sudoers.d/deploy-user-cachetool
-# Allow the deployment user to reset OPcache as www-data without a password
-$DEPLOY_USER ALL=(www-data) NOPASSWD: /usr/local/bin/reset_opcache.sh
+# Allow the deployment user to reset OPcache as $FPM_USER without a password
+$DEPLOY_USER ALL=($FPM_USER) NOPASSWD: /usr/local/bin/reset_opcache.sh
 EOF
 chmod 0440 /etc/sudoers.d/deploy-user-cachetool
 success "Sudoers rule created."
@@ -89,12 +99,12 @@ info "Configuring log file and rotation..."
 groupadd -f deployers
 usermod -aG deployers "$DEPLOY_USER"
 
-touch /var/log/deployment.log
-chown "root:deployers" /var/log/deployment.log
-chmod g+w /var/log/deployment.log
+touch "$LOG_PATH"
+chown "root:deployers" "$LOG_PATH"
+chmod g+w "$LOG_PATH"
 
 cat << EOF > /etc/logrotate.d/adam-deployment
-/var/log/deployment.log {
+$LOG_PATH {
     daily
     rotate 7
     missingok
@@ -108,7 +118,7 @@ success "Log file and rotation configured."
 
 # --- 5. Schedule the Cron Job ---
 info "Scheduling the cron job for user '$DEPLOY_USER'..."
-CRON_COMMAND="*/5 * * * * cd $DEPLOY_DIR && git pull && ./deploy.sh >> /var/log/deployment.log 2>&1"
+CRON_COMMAND="*/5 * * * * cd $DEPLOY_DIR && git pull && ./deploy.sh >> $LOG_PATH 2>&1"
 CRON_JOB_EXISTS=$(crontab -u "$DEPLOY_USER" -l 2>/dev/null | grep -F "$DEPLOY_DIR/deploy.sh" | grep -v '^\s*#' || true)
 
 if [ -n "$CRON_JOB_EXISTS" ]; then

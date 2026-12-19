@@ -14,21 +14,19 @@ fi
 # If SUDO_USER is set, use it; otherwise fallback to current user (root)
 REAL_USER="${SUDO_USER:-$(whoami)}"
 
+# --- Shared helpers (colours, log, error_exit, generate_password, load_deploy_conf) ---
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
 # --- Configuration & Constants ---
-BASE_WEB_DIR="/var/webdata"
-APP_BASE_DIR="/var/www/adam"
-BASE_APP_DIR="$APP_BASE_DIR/live"
-# School configuration files live outside every release; each release holds a link to each one.
-# deploy.sh keeps the links (sync-configs.sh).
-CONFIGS_DIR="$APP_BASE_DIR/configs"
-DEPLOY_MUTEX="$APP_BASE_DIR/deploy.mutex"
+# APP_BASE_DIR, FPM_USER, FPM_GROUP and WEB_DATA_DIR come from deploy.conf, with the old values as
+# defaults. LIVE_DIR, CONFIGS_DIR and DEPLOY_MUTEX are derived from APP_BASE_DIR.
+load_deploy_conf
+BASE_WEB_DIR="$WEB_DATA_DIR"
+BASE_APP_DIR="$LIVE_DIR"
 APACHE_AVAIL_DIR="/etc/apache2/sites-available"
 # shellcheck disable=SC2034 # log () in lib/common.sh writes here
 LOG_FILE="./adam_setup.log"
-
-# --- Shared helpers (colours, log, error_exit, generate_password) ---
-# shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
 
 # --- Functions ---
 
@@ -182,8 +180,8 @@ mkdir -p "$BASE_WEB_DIR/adam/$school/"{pictures,backup,docrep}
 mkdir -p "$BASE_WEB_DIR/temp/$school"
 
 log "Setting permissions..."
-chown -R www-data:www-data "$BASE_WEB_DIR/adam/$school"
-chown -R www-data:www-data "$BASE_WEB_DIR/temp/$school"
+chown -R "$FPM_USER:$FPM_GROUP" "$BASE_WEB_DIR/adam/$school"
+chown -R "$FPM_USER:$FPM_GROUP" "$BASE_WEB_DIR/temp/$school"
 chmod -R 750 "$BASE_WEB_DIR/adam/$school" 
 
 # --- Step 5: Application Configuration ---
@@ -213,12 +211,12 @@ EOF
 config_file="$CONFIGS_DIR/config.$domain.ini"
 
 # The shared folder is normally created by deploy.sh. Create it the same way if it is missing:
-# owned by the deploy user (the owner of the releases folder), readable by www-data, and setgid so
-# the files in it keep the www-data group.
+# owned by the deploy user (the owner of the releases folder), readable by the web server (FPM_GROUP), and setgid so
+# the files in it keep that group.
 if [[ ! -d "$CONFIGS_DIR" ]]; then
     log "Creating $CONFIGS_DIR..."
     mkdir -p "$CONFIGS_DIR"
-    chown "$(stat -c %U "$APP_BASE_DIR/releases"):www-data" "$CONFIGS_DIR"
+    chown "$(stat -c %U "$APP_BASE_DIR/releases"):$FPM_GROUP" "$CONFIGS_DIR"
     chmod 2750 "$CONFIGS_DIR"
 fi
 
@@ -240,9 +238,9 @@ fi
 # Move config safely
 mv "$temp_config" "$config_file"
 
-# Set Owner to the actual User ($SUDO_USER), but Group to www-data.
+# Set Owner to the actual User ($SUDO_USER), but Group to FPM_GROUP.
 # This ensures the user can edit it, and Apache can read it (via group permissions).
-chown "${REAL_USER}:www-data" "$config_file"
+chown "${REAL_USER}:$FPM_GROUP" "$config_file"
 chmod 644 "$config_file"
 
 # Link it into the live release. Later releases get their link from deploy.sh.
@@ -324,19 +322,19 @@ cron_entry="* * * * * php $BASE_APP_DIR/cron.php --config=$domain > /dev/null 2>
 install_cron() {
     log "Updating Crontab..."
     local current_cron new_cron
-    current_cron=$(crontab -l -u www-data 2>/dev/null || true)
+    current_cron=$(crontab -l -u "$FPM_USER" 2>/dev/null || true)
     new_cron=$(echo "$current_cron" | grep -v -e "--config=$domain" || true)
 
     echo "$new_cron
-$cron_entry" | crontab -u www-data -
+$cron_entry" | crontab -u "$FPM_USER" -
     log "Cron installed for $domain."
 }
 
-# Run as www-data: ADAM writes caches into the school's temp directory, and files created
+# Run as FPM_USER: ADAM writes caches into the school's temp directory, and files created
 # there by root would be unwritable for the web server afterwards.
 schema_is_current() {
     grep -q "Schema is up to date" \
-        < <(sudo -u www-data php "$BASE_APP_DIR/adam" schema:status "--config=$domain" 2>/dev/null)
+        < <(sudo -u "$FPM_USER" php "$BASE_APP_DIR/adam" schema:status "--config=$domain" 2>/dev/null)
 }
 
 echo
@@ -352,7 +350,7 @@ while true; do
 
     if [[ "$installer_answer" == "skip" ]]; then
         echo -e "${YELLOW}Cron NOT installed. Once the web installer has finished, add this line to${NC}"
-        echo -e "${YELLOW}www-data's crontab (sudo crontab -u www-data -e):${NC}"
+        echo -e "${YELLOW}${FPM_USER}'s crontab (sudo crontab -u $FPM_USER -e):${NC}"
         echo "    $cron_entry"
         log "Cron skipped for $domain."
         break
@@ -365,7 +363,7 @@ while true; do
 
     echo -e "${RED}The database is not installed, or migrations are still pending.${NC}"
     echo " 1. Has the installation form been submitted, and has it finished loading?"
-    echo " 2. Check: sudo -u www-data php $BASE_APP_DIR/adam schema:status --config=$domain"
+    echo " 2. Check: sudo -u $FPM_USER php $BASE_APP_DIR/adam schema:status --config=$domain"
 done
 
 echo

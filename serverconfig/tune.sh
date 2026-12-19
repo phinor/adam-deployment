@@ -52,7 +52,15 @@ else
 fi
 
 # --- Database Location Detection ---
-CONFIG_DIR="/var/www/adam/live"
+# The school configurations live in APP_BASE_DIR/configs (deploy.conf), linked into each release.
+# deploy.conf is read, not run: apply runs as root.
+# shellcheck source=lib/config.sh
+source "$(dirname "$(readlink -f "$0")")/../lib/config.sh"
+APP_BASE_DIR=$(config_value "$(dirname "$(readlink -f "$0")")/../deploy.conf" APP_BASE_DIR) || APP_BASE_DIR=""
+APP_BASE_DIR="${APP_BASE_DIR:-/var/www/adam}"
+CONFIG_DIR="$APP_BASE_DIR/configs"
+# A server not yet given the shared folder holds the files in the live release.
+[ -d "$CONFIG_DIR" ] || CONFIG_DIR="$APP_BASE_DIR/live"
 USE_LOCAL_DB=true
 DETECTION_MSG="Default (Local DB)"
 

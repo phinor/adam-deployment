@@ -3,6 +3,8 @@
 # variables only; source it, do not run it. It changes no shell options.
 
 COMMON_LIB_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=lib/config.sh
+source "$COMMON_LIB_DIR/config.sh"
 
 # --- Formatting ---
 # Not every script that sources this file uses every colour.
@@ -82,17 +84,23 @@ generate_password ()
     done
 }
 
-# load_deploy_conf: takes APP_BASE_DIR from deploy.conf beside the scripts (unless already set;
-# DEPLOY_CONF_FILE overrides the location) and derives the paths below it.
+# load_deploy_conf: takes APP_BASE_DIR, FPM_USER, FPM_GROUP and WEB_DATA_DIR from deploy.conf beside
+# the scripts (DEPLOY_CONF_FILE overrides the location), each unless already set, and derives the
+# paths below APP_BASE_DIR. Values are read, never evaluated: these scripts run as root.
 load_deploy_conf ()
 {
-    local conf="${DEPLOY_CONF_FILE:-$COMMON_LIB_DIR/../deploy.conf}"
+    local conf="${DEPLOY_CONF_FILE:-$COMMON_LIB_DIR/../deploy.conf}" key value
 
-    if [ -z "${APP_BASE_DIR:-}" ] && [ -f "$conf" ]; then
-        # shellcheck disable=SC1090
-        APP_BASE_DIR=$(source "$conf" > /dev/null 2>&1; echo "${APP_BASE_DIR:-}")
-    fi
+    for key in APP_BASE_DIR FPM_USER FPM_GROUP WEB_DATA_DIR; do
+        [ -z "${!key:-}" ] || continue
+        if value=$(config_value "$conf" "$key") && [ -n "$value" ]; then
+            printf -v "$key" '%s' "$value"
+        fi
+    done
     APP_BASE_DIR="${APP_BASE_DIR:-/var/www/adam}"
+    FPM_USER="${FPM_USER:-www-data}"
+    FPM_GROUP="${FPM_GROUP:-$FPM_USER}"
+    WEB_DATA_DIR="${WEB_DATA_DIR:-/var/webdata}"
     # shellcheck disable=SC2034 # read by the scripts that source this file
     CONFIGS_DIR="$APP_BASE_DIR/configs"
     LIVE_DIR="$APP_BASE_DIR/live"

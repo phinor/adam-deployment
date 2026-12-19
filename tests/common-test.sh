@@ -71,6 +71,28 @@ check "load_deploy_conf reads deploy.conf" equals "$(cat "$WORK/conf.out")" "/sr
 ) > "$WORK/conf.out"
 check "load_deploy_conf keeps APP_BASE_DIR when set" equals "$(cat "$WORK/conf.out")" "/srv/already|/srv/already/live"
 
+cat > "$WORK/conf/full.conf" <<'CONF'
+APP_BASE_DIR='/srv/quoted'
+FPM_USER=web
+WEB_DATA_DIR="/data/$(touch "$WORK/ran")"
+# FPM_GROUP=ignored
+CONF
+(
+    unset APP_BASE_DIR FPM_USER FPM_GROUP WEB_DATA_DIR
+    DEPLOY_CONF_FILE="$WORK/conf/full.conf"
+    load_deploy_conf
+    echo "$APP_BASE_DIR|$FPM_USER|$FPM_GROUP|$WEB_DATA_DIR"
+) > "$WORK/conf.out"
+check "load_deploy_conf reads the other keys, unquoted" equals "$(cat "$WORK/conf.out")" '/srv/quoted|web|web|/data/$(touch "$WORK/ran")'
+check "load_deploy_conf runs nothing in deploy.conf" [ ! -e "$WORK/ran" ]
+(
+    unset APP_BASE_DIR FPM_USER FPM_GROUP WEB_DATA_DIR
+    DEPLOY_CONF_FILE="$WORK/conf/none.conf"
+    load_deploy_conf
+    echo "$APP_BASE_DIR|$FPM_USER|$FPM_GROUP|$WEB_DATA_DIR"
+) > "$WORK/conf.out"
+check "load_deploy_conf defaults without deploy.conf" equals "$(cat "$WORK/conf.out")" "/var/www/adam|www-data|www-data|/var/webdata"
+
 # --- 4. adam ---
 LIVE_DIR="$WORK/live"
 ADAM_CMD="echo RAN" adam school.test schema:status --foo > "$WORK/adam.out"
