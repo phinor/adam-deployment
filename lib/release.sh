@@ -262,8 +262,10 @@ read_github_token ()
 }
 
 # fetch_latest_release: LATEST_RELEASE_INFO (the API's JSON), TARBALL_URL and LATEST_HASH (the
-# release's tag, which is the commit's short hash). Whatever /releases/latest names is installed,
-# even an older release: deleting a release on GitHub is how the fleet is rolled back.
+# release's tag: a CalVer number such as 26.12.1, or the commit's short hash that older releases
+# carry). The tag is only compared for equality and used as a folder name. Whatever
+# /releases/latest names is installed, even an older release: deleting a release on GitHub is how
+# the fleet is rolled back.
 #
 # The last answer and its ETag are kept in release-cache/, and each request sends If-None-Match. A
 # 304 (which GitHub does not count against the rate limit) means the answer is unchanged, so the
@@ -494,7 +496,7 @@ activate_release ()
 prune_releases ()
 {
     echo "Cleaning up old releases..."
-    # Release folders are named by commit hash (or tmp-<hash>-<time>), so ls is safe here. grep
+    # Release folders are named by release tag (or tmp-<tag>-<time>), so ls is safe here. grep
     # finds nothing when the live release is the only one, which is not a failure.
     # shellcheck disable=SC2010,SC2012
     ls -1dt "$RELEASES_DIR"/* \
@@ -525,7 +527,7 @@ previous_release ()
 {
     local live dir
     live=$(basename "$(readlink -f "$LIVE_LINK" 2> /dev/null)" 2> /dev/null || true)
-    # Release folders are named by commit hash, so ls is safe here.
+    # Release folders are named by release tag, so ls is safe here.
     # shellcheck disable=SC2012
     ls -1t "$RELEASES_DIR" 2> /dev/null | while IFS= read -r dir; do
         case "$dir" in tmp-*) continue ;; esac
