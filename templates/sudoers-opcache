@@ -1,0 +1,3 @@
+# Written by provision/04-deploy-agent.sh: lets the deploy user reset OPcache as the web server's
+# user without a password. Re-run that script to change it.
+{{DEPLOY_USER}} ALL=({{FPM_USER}}) NOPASSWD: /usr/local/bin/reset_opcache.sh

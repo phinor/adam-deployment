@@ -14,8 +14,10 @@ generate an SSH key with `ssh-keygen`. Rerun the `cat ~/.ssh/id*.pub` command on
 3. Add the public key to this repository's deploy keys: https://github.com/phinor/adam-deployment/settings/keys
 4. Run the following command while logged in as the deployment user: `cd ~ && git clone git@github.com:phinor/adam-deployment.git deploy`
 5. If ssh is blocked on the firewall, try this: `cd ~ && git clone https://github.com/phinor/adam-deployment.git deploy`
-7. Run `cd ~/deploy && sudo ./install.sh` command to set up the deployment script. Most defaults are fine to accept. Don't forget to paste
-   in a Github PAT. Generate the PAT here: https://github.com/settings/personal-access-tokens
+7. Run `cd ~/deploy && sudo provision/04-deploy-agent.sh` to set up the deployment agent. Most defaults are fine to
+   accept. It asks for a GitHub PAT, without showing it; generate one here:
+   https://github.com/settings/personal-access-tokens. It is safe to run again: it keeps `deploy.conf` and the token,
+   and repairs the rest.
 8. Wait for the installed `cron` script to run on */5.
 9. Verify that a release folder has been created and that a `live` symbolic link exists within the deployment folder.
 10. Copy the school configuration files (`config.ini`, `config.*.ini`) from the existing installation into the live
@@ -23,6 +25,19 @@ generate an SSH key with `ssh-keygen`. Rerun the `cat ~/.ssh/id*.pub` command on
     links. Copy any other `*.ini` files into the live release folder as well. `secrets.ini` comes with each release
     (`fetch-secrets.sh`), so it needs no copying once a release carries it.
 11. Verify site still works.
+
+### Where things are
+
+| Folder | Holds | When it runs |
+| --- | --- | --- |
+| root | `deploy.sh` (cron), `sync-configs.sh`, the school move and restore scripts | every deployment, or by hand |
+| `lib/` | shared Bash functions, sourced, never run | |
+| `provision/` | `01-base.sh`, `02-web.sh`, `03-wkhtmltopdf.sh`, `04-deploy-agent.sh` (in that order, as root, on a new server), `new-school.sh` | once per server or school |
+| `templates/` | the files the provisioning scripts write (Apache site, school configuration, PHP settings, sudoers rule, log rotation) | |
+| `tools/` | `tune.sh`, and `reset_opcache.sh` (installed as `/usr/local/bin/reset_opcache.sh`) | by hand |
+
+The old paths (`install.sh`, `install-wkhtmltopdf.sh`, `serverconfig/*.sh`) still work until 2027-02-18: each prints
+its new path and runs it.
 
 ## Maintenance
 
@@ -35,7 +50,7 @@ rollback therefore keeps the current configuration, and a deployment never loses
 - **Edit the file in `configs`**, not through the link in `live`. `sed -i`, `mv` and `rsync` replace a link with an
   ordinary file. ADAM reads that file at once, and the next deployment copies it into `configs` (keeping the
   replaced copy in `configs/replaced/`) and links it again. A rollback before that deployment would lose the edit.
-- **Add a school** with `serverconfig/new_school.sh`. It writes the file into `configs` and links it into `live`.
+- **Add a school** with `sudo provision/new-school.sh`. It writes the file into `configs` and links it into `live`.
 - **Remove a school** by deleting both `configs/config.<host>.ini` and the link `live/config.<host>.ini`. A link left
   behind makes ADAM run that school's `--all-tenants` commands against the default `config.ini`; the next deployment
   removes it.
@@ -60,7 +75,7 @@ step. The same failure for the same release is reported again only after a day. 
 
 Set `BUGSNAG_API_KEY=` (empty) in `deploy.conf` to turn reporting off on a server. A deployment also warns, without
 failing, when `/usr/local/bin/reset_opcache.sh` or the sudoers rule no longer match this clone: re-run
-`sudo ./install.sh` to repair them.
+`sudo provision/04-deploy-agent.sh` to repair them.
 
 ### Following another branch (a canary)
 

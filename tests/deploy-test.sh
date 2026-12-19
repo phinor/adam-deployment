@@ -78,8 +78,8 @@ chmod +x "$WORK/bin/"*
 # --- The clone and the server ---
 CLONE="$WORK/clone"
 mkdir -p "$CLONE"
-cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/reset_opcache.sh" "$ROOT/lib" "$CLONE/"
-cp "$ROOT/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
+cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/tools" "$ROOT/lib" "$CLONE/"
+cp "$ROOT/tools/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
 BASE="$WORK/base"
 echo "secret-token" > "$WORK/token"
 
@@ -278,7 +278,7 @@ check "opcache: the clean-up still runs" contains "$WORK/out" "Cleaning up old r
 check "drift: the changed copy is named" contains "$WORK/out" "installed-reset_opcache.sh differs from"
 check "drift: the sudoers rule is found" lacks "$WORK/out" "no sudoers rule"
 make_release jjj0000
-cp "$ROOT/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
+cp "$ROOT/tools/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
 FAKE_SUDO_RULES="    (someone-else) NOPASSWD: $WORK/installed-reset_opcache.sh" deploy
 check "drift: a rule for another user is named" contains "$WORK/out" "no sudoers rule lets this user run"
 check "drift: an unchanged copy is not named" lacks "$WORK/out" "differs from"

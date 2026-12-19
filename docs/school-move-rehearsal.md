@@ -4,12 +4,12 @@ Run this with the operator on scratch machines before the first real move. Write
 
 ## Set-up
 
-- [ ] Build two scratch machines, A (source) and B (destination), with `serverconfig/install_base.sh` and
-  `serverconfig/install_web.sh`. Install the deploy checkout and run `deploy.sh` on both. The ADAM release must include
+- [ ] Build two scratch machines, A (source) and B (destination), with `provision/01-base.sh` and
+  `provision/02-web.sh`. Install the deploy checkout and run `deploy.sh` on both. The ADAM release must include
   `schema:refresh`.
   Look for: a `live` link and a release folder on both.
   Result:
-- [ ] On A, make a scratch school with `sudo ./serverconfig/new_school.sh` on a local database. Add a few documents and
+- [ ] On A, make a scratch school with `sudo provision/new-school.sh` on a local database. Add a few documents and
   one legacy key folder.
   Look for: the school opens; documents download.
   Result:

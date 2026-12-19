@@ -1,5 +1,5 @@
 #!/bin/bash
-# Shared helpers for the school migration scripts and new_school.sh. Defines functions and
+# Shared helpers for the school migration scripts and provision/new-school.sh. Defines functions and
 # variables only; source it, do not run it. It changes no shell options.
 
 COMMON_LIB_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
@@ -105,6 +105,40 @@ load_deploy_conf ()
     CONFIGS_DIR="$APP_BASE_DIR/configs"
     LIVE_DIR="$APP_BASE_DIR/live"
     DEPLOY_MUTEX="$APP_BASE_DIR/deploy.mutex"
+}
+
+# render_template <file> [NAME=value...]: prints the template with every {{NAME}} replaced by its
+# value, taken literally (no escapes or expansions). A placeholder left without a value is an
+# error, so a template and its caller cannot drift apart unnoticed.
+render_template ()
+{
+    local template="$1" pair
+    shift
+    [ -f "$template" ] || { echo "render_template: no template $template" >&2; return 1; }
+    local -a names=() values=()
+    for pair in "$@"; do
+        names+=("${pair%%=*}")
+        values+=("${pair#*=}")
+    done
+    NAMES=$(printf '%s\n' "${names[@]+"${names[@]}"}") VALUES=$(printf '%s\001' "${values[@]+"${values[@]}"}") awk '
+        BEGIN {
+            n = split(ENVIRON["NAMES"], name, "\n")
+            split(ENVIRON["VALUES"], value, "\001")
+            for (i = 1; i <= n; i++) if (name[i] != "") map["{{" name[i] "}}"] = value[i]
+        }
+        {
+            out = ""
+            line = $0
+            while (match(line, /\{\{[A-Z_][A-Z0-9_]*\}\}/)) {
+                key = substr(line, RSTART, RLENGTH)
+                if (!(key in map)) { print "render_template: no value for " key > "/dev/stderr"; failed = 1; exit 1 }
+                out = out substr(line, 1, RSTART - 1) map[key]
+                line = substr(line, RSTART + RLENGTH)
+            }
+            print out line
+        }
+        END { if (failed) exit 1 }
+    ' "$template"
 }
 
 # adam <domain> <args...>: runs ADAM for one school. ADAM_CMD replaces the prefix in tests.

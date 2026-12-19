@@ -9,12 +9,13 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 ## Repository Structure
 
 - **`deploy.sh`** — Main deployment orchestrator (cron-driven). Loads `lib/`, then `main "$@"` as its last line (git pull may replace the file under a running process). The steps are in `lib/release.sh`: fetch latest GitHub release, download tarball, `composer install`, atomic symlink swap, OPcache reset, prune. Before the lock check it warns about (and reports) a stale clone and follows `DEPLOY_BRANCH`. Each run is recorded in `$APP_BASE_DIR/deploy-status`; a failure is reported to BugSnag once a day per step and release. Exit codes: 0 deployed/current/manually locked, 99 another run holds `deploy.mutex`, otherwise the failing step's.
-- **`install.sh`** — One-time setup wizard. Prompts for config values, creates `deploy.conf`, installs dependencies (jq, cachetool), sets up the cron job.
+- **`provision/04-deploy-agent.sh`** (was `install.sh`) — Sets up the deployment agent: `deploy.conf`, the token (asked without echo), jq, cachetool (pinned version and SHA-256), `/usr/local/bin/reset_opcache.sh`, the sudoers rule, the log and its rotation, the cron line. Idempotent: re-running it is the repair for drift. It never chowns under `APP_BASE_DIR` (configs/ has the web server's group).
 - **`deploy.conf`** / **`deploy.dist.conf`** — Runtime config (gitignored) and its template. Key vars: `GITHUB_REPO`, `TOKEN_PATH`, `APP_BASE_DIR`, `KEEP_RELEASES`, `FPM_USER`. Optional, each defaulting to the value the scripts used before it existed: `WEB_DATA_DIR`, `FPM_GROUP`, `DEPLOY_LOG_FILE`, `DEPLOY_BRANCH`, `BUGSNAG_API_KEY` (see `lib/config.sh`). A script reads a path or user name from here, never writes it in again.
 - **`sync-configs.sh`** — Keeps school configuration files (`config.ini`, `config.<host>.ini`) in `$APP_BASE_DIR/configs` and links them into a release. Collects ordinary files from the live release first (they are newer than the shared copy), and removes links whose file has gone. Safe to re-run; also the repair command for `live`.
 - **`fetch-secrets.sh`** — Called by `deploy.sh` with the release JSON on stdin: downloads the release's `secrets.ini` asset (Google, Entra and Slack secrets shared by every school) into the new release, validates it, and replaces the copy carried from the live release. A failed download or a bad file aborts the deploy. A release with no asset keeps the carried file; with `REQUIRE_SECRETS=1` (set in `deploy.sh`) and nothing carried, the deploy aborts. Never prints a value. Plan: `docs/superpowers/plans/2026-11-07-shared-secrets-rotation.md` in phinor/adam.
-- **`reset_opcache.sh`** — Dynamically finds the PHP-FPM socket and clears OPcache via cachetool.
-- **`install-composer.sh`** / **`install-wkhtmltopdf.sh`** — Dependency installers with checksum validation.
+- **`tools/reset_opcache.sh`** — Finds the PHP-FPM socket and clears OPcache via cachetool. The provisioning script installs it as `/usr/local/bin/reset_opcache.sh`, which `deploy.sh` runs through sudo and compares with this copy.
+- **`provision/03-wkhtmltopdf.sh`** — wkhtmltopdf installer with checksum validation.
+- **Compatibility stubs** — `install.sh`, `install-wkhtmltopdf.sh` and `serverconfig/*.sh` print the new path and `exec` it. Remove them all in one commit after 2027-02-18.
 - **`move-database.sh`** — Moves one school's local MySQL database to mysql1/mysql3 (run as root on the school's server). Closes the school, copies, verifies row counts, repoints the configuration, runs `schema:refresh`. Resumable by step.
 - **`restore-school-backup.sh`** — Restores an ADAM backup (`.sql` or `.sql.gz`) into a school's database (run as root on the school's server). Closes the school, imports, finishes queued jobs and pauses unsent messages the dump brought back (only when it holds `queue_work` / `messages`), runs `schema:migrate`, `schema:refresh` and `schema:status`, reopens. Not resumable by step: a re-run repeats the whole restore. See "Restoring a school's backup" in README.md.
 - **`move-school.sh`** / **`migrate-source.sh`** — Move a school to another web server. `move-school.sh` runs on the destination; it calls `migrate-source.sh` (the source's half) over SSH with sudo. Resumable by step; `--abort` works until the DNS step. See "Moving a school" in README.md.
@@ -23,11 +24,13 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 - **Root and the deploy user's folders** — The move scripts run as root, but `APP_BASE_DIR` and `configs/` belong to the deploy user. Root never writes, chowns or chmods there except through `install_into_configs` (or as the deploy user, with `sudo -u`); `deploy.mutex` is opened read-only and must exist; logs and state go to the root-owned `/var/log/adam-migrate/`.
 - **`tests/*-test.sh`** — Plain Bash tests for the scripts and `lib/`. `deploy-test.sh` runs the real `deploy.sh` with curl, composer, php and sudo faked on PATH; `branch-test.sh` uses a local bare repository as origin.
 - **`docs/school-move-rehearsal.md`** — Checklist for rehearsing a school move on scratch machines.
-- **`serverconfig/`** — Modular server setup scripts:
-  - `install_base.sh` — OS hardening (users, SSH, UFW firewall, fail2ban)
-  - `install_web.sh` — LAMP stack (Apache, PHP 8.4-FPM, MySQL, Composer)
-  - `new_school.sh` — Per-school ADAM instance (directories, vhost, database, SSL). Writes the configuration into `configs/` and links it into `live`, holding `deploy.mutex` while it does
-  - `tune.sh` — Auto-tunes MySQL/PHP-FPM based on detected RAM/CPU. Modes: `report`, `apply`, `revert`.
+- **`provision/`** — Run once, as root, in order on a new server:
+  - `01-base.sh` — OS hardening (users, SSH, UFW firewall, fail2ban)
+  - `02-web.sh` — LAMP stack (Apache, PHP 8.4-FPM, MySQL, Composer)
+  - `03-wkhtmltopdf.sh`, `04-deploy-agent.sh` — see above
+  - `new-school.sh` — Per-school ADAM instance (directories, vhost, database, SSL). Writes the configuration into `configs/` and links it into `live`, holding `deploy.mutex` while it does
+- **`templates/`** — Files the provisioning scripts write, filled by `render_template` (`lib/common.sh`): `{{NAME}}` placeholders, values taken literally, a missing value is an error. `tests/common-test.sh` pins each template's placeholders.
+- **`tools/tune.sh`** — Auto-tunes MySQL/PHP-FPM based on detected RAM/CPU. Modes: `report`, `apply`, `revert`.
 
 ## Deployment Architecture
 
@@ -64,16 +67,18 @@ deploy.lock    → touch to pause deployments
 ./deploy.sh
 
 # Server setup (run as root, in order)
-sudo ./serverconfig/install_base.sh
-sudo ./serverconfig/install_web.sh
+sudo provision/01-base.sh
+sudo provision/02-web.sh
+sudo provision/03-wkhtmltopdf.sh
+sudo provision/04-deploy-agent.sh    # also the repair for drift
 
 # Add a new school instance
-sudo ./serverconfig/new_school.sh
+sudo provision/new-school.sh
 
 # Performance tuning
-./serverconfig/tune.sh report        # dry-run
-sudo ./serverconfig/tune.sh apply    # apply with backups
-sudo ./serverconfig/tune.sh revert   # restore from backups
+tools/tune.sh report        # dry-run
+sudo tools/tune.sh apply    # apply with backups
+sudo tools/tune.sh revert   # restore from backups
 
 # Restore a school's backup (see README.md, "Restoring a school's backup")
 sudo ./restore-school-backup.sh <domain> <dump.sql|dump.sql.gz> [--yes]
@@ -110,7 +115,7 @@ These scripts depend on parts of the ADAM release they install. ADAM core (`phin
 `tests/Unit/Support/Cli/DeployContractTest.php` and lists the whole contract in `docs/ai-sibling-repositories.md`.
 
 - Commands: `php adam schema:migrate --all-tenants`, `cache:clear --all-tenants` and `queue:restart --all-tenants` in
-  `deploy.sh`; `php adam schema:status --config=<host>` in `serverconfig/new_school.sh`. The move and restore scripts
+  `deploy.sh`; `php adam schema:status --config=<host>` in `provision/new-school.sh`. The move and restore scripts
   also run `schema:refresh`, `maintenance:enable`/`maintenance:disable`, `secrets:generate`, `secrets:check`,
   `docrep:storage-status --json` and `health:check --deep`, each with `--config=<host>`; the test pins only some of
   these.
