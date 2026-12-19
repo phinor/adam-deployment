@@ -1,0 +1,292 @@
+#!/bin/bash
+# Runs the real deploy.sh against a temporary APP_BASE_DIR, with curl, composer, php and sudo
+# replaced by fakes on PATH. The fake curl answers the GitHub API from $WORK/api and serves
+# tarballs from $WORK/tarballs, so no network is used.
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+FAILS=0
+
+pass () { echo "ok:   $1"; }
+fail () { echo "FAIL: $1"; FAILS=$((FAILS + 1)); }
+check ()
+{
+    local description="$1"
+    shift
+    if "$@"; then pass "$description"; else fail "$description"; fi
+}
+contains () { grep -qF -- "$2" "$1"; }
+lacks () { ! grep -qF -- "$2" "$1"; }
+equals () { [ "$1" = "$2" ]; }
+
+# --- Fakes ---
+mkdir -p "$WORK/bin" "$WORK/api" "$WORK/tarballs" "$WORK/reports"
+
+# curl: the API URL answers $WORK/api/latest.json; a tarball URL (…/tarball/<tag>) is served
+# from $WORK/tarballs/<tag>.tar.gz, or fails like curl --fail on a 404.
+cat > "$WORK/bin/curl" <<'EOF'
+#!/bin/bash
+out="" url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -H) shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+echo "curl $url" >> "$FAKE_LOG"
+case "$url" in
+    https://notify.test*)
+        [ -z "${FAKE_NOTIFY_FAILS:-}" ] || exit 7
+        cat > "$FAKE_REPORTS/$(date +%s%N).json"
+        exit 0 ;;
+    */releases/latest) body="$FAKE_API/latest.json" ;;
+    */tarball/*) body="$FAKE_TARBALLS/${url##*/}.tar.gz" ;;
+    *) exit 22 ;;
+esac
+[ -f "$body" ] || exit 22
+if [ -n "$out" ]; then cp "$body" "$out"; else cat "$body"; fi
+EOF
+
+cat > "$WORK/bin/composer" <<'EOF'
+#!/bin/bash
+echo "composer $*" >> "$FAKE_LOG"
+if [ -n "${FAKE_COMPOSER_FAILS:-}" ]; then
+    echo "Your requirements could not be resolved (token ghp_abcdefghijklmnopqrstuvwxyz0123456789)"
+    exit 1
+fi
+EOF
+
+# php <release>/adam <command>: logs which release ran which command.
+cat > "$WORK/bin/php" <<'EOF'
+#!/bin/bash
+echo "php $(basename "$(dirname "$(readlink -f "$1")")") ${*:2}" >> "$FAKE_LOG"
+EOF
+
+# sudo: -n -l prints $FAKE_SUDO_RULES; reset_opcache.sh fails when FAKE_OPCACHE_FAILS is set.
+cat > "$WORK/bin/sudo" <<'EOF'
+#!/bin/bash
+echo "sudo $*" >> "$FAKE_LOG"
+if [ "$*" = "-n -l" ]; then printf '%s\n' "${FAKE_SUDO_RULES:-}"; exit 0; fi
+case "$*" in *reset_opcache.sh*) [ -z "${FAKE_OPCACHE_FAILS:-}" ] ;; esac
+EOF
+chmod +x "$WORK/bin/"*
+
+# --- The clone and the server ---
+CLONE="$WORK/clone"
+mkdir -p "$CLONE"
+cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/reset_opcache.sh" "$ROOT/lib" "$CLONE/"
+cp "$ROOT/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
+BASE="$WORK/base"
+echo "secret-token" > "$WORK/token"
+
+write_conf ()
+{
+    cat > "$CLONE/deploy.conf" <<EOF
+GITHUB_REPO="phinor/adam"
+TOKEN_PATH="$WORK/token"
+APP_BASE_DIR="$BASE"
+KEEP_RELEASES=${1:-3}
+FPM_USER="$(id -un)"
+EOF
+}
+
+# make_release <tag>: builds a tarball for the tag (one top-level folder, as GitHub's) and points
+# the API's latest release at it.
+make_release ()
+{
+    local tag="$1" src="$WORK/src/phinor-adam-$1"
+    mkdir -p "$src/includes"
+    echo "<?php // $tag" > "$src/adam"
+    echo "$tag" > "$src/VERSION"
+    tar -czf "$WORK/tarballs/$tag.tar.gz" -C "$WORK/src" "phinor-adam-$tag"
+    point_latest_at "$tag"
+}
+
+point_latest_at ()
+{
+    printf '{"tag_name":"%s","tarball_url":"https://api.github.com/repos/phinor/adam/tarball/%s","assets":[]}\n' \
+        "$1" "$1" > "$WORK/api/latest.json"
+}
+
+# deploy: runs deploy.sh as cron does; output in $WORK/out, exit code in $RC.
+deploy ()
+{
+    : > "$WORK/fake.log"
+    (cd "$CLONE" && PATH="$WORK/bin:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_API="$WORK/api" \
+        FAKE_TARBALLS="$WORK/tarballs" FAKE_REPORTS="$WORK/reports" BUGSNAG_NOTIFY_URL="https://notify.test/" \
+        OPCACHE_SCRIPT_INSTALLED="$WORK/installed-reset_opcache.sh" \
+        ./deploy.sh) > "$WORK/out" 2>&1
+    RC=$?
+}
+
+live_release () { basename "$(readlink -f "$BASE/live")"; }
+reports () { find "$WORK/reports" -name '*.json' | wc -l; }
+last_report () { find "$WORK/reports" -name '*.json' | sort | tail -n 1; }
+status () { awk -v key="$1" 'index($0, key "=") == 1 { v = substr($0, length(key) + 2) } END { print v }' "$BASE/deploy-status"; }
+
+mkdir -p "$BASE/configs"
+echo "[settings]" > "$BASE/configs/config.school.test.ini"
+write_conf 3
+
+# --- 1. A first deployment ---
+make_release aaa1111
+deploy
+check "first: exits 0" equals "$RC" 0
+check "first: live points at the release" equals "$(live_release)" "aaa1111"
+check "first: current.txt names it" equals "$(cat "$BASE/current.txt")" "aaa1111"
+check "first: the release knows its version" equals "$(cat "$BASE/releases/aaa1111/includes/current.txt")" "aaa1111"
+check "first: composer ran in the build" contains "$WORK/fake.log" "composer install --no-dev --optimize-autoloader --no-progress"
+check "first: migrations ran on the new release" contains "$WORK/fake.log" "php tmp-aaa1111-"
+check "first: the school's configuration is linked" [ -L "$BASE/releases/aaa1111/config.school.test.ini" ]
+check "first: caches cleared on the live release" contains "$WORK/fake.log" "php aaa1111 cache:clear --all-tenants"
+check "first: queue restarted" contains "$WORK/fake.log" "php aaa1111 queue:restart --all-tenants"
+check "first: OPcache reset as FPM_USER" contains "$WORK/fake.log" "sudo -u $(id -un) /usr/local/bin/reset_opcache.sh"
+check "first: says it succeeded" contains "$WORK/out" "Deployment of version aaa1111 successful!"
+check "first: no temporary folder left" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
+check "first: no run folder left" [ -z "$(find "$BASE" -maxdepth 1 -name '.deploy-run.*')" ]
+check "first: status says deployed" equals "$(status result)|$(status release)" "deployed|aaa1111"
+check "first: nothing reported" equals "$(reports)" 0
+
+# --- 2. Nothing new ---
+deploy
+check "unchanged: exits 0" equals "$RC" 0
+check "unchanged: says so" contains "$WORK/out" "Application is already up to date (Version: aaa1111)."
+check "unchanged: downloads nothing" lacks "$WORK/fake.log" "tarball"
+check "unchanged: runs no ADAM command" lacks "$WORK/fake.log" "php "
+check "unchanged: status says current" equals "$(status result)" "current"
+
+# --- 3. A failed build leaves live alone ---
+make_release bbb2222
+FAKE_COMPOSER_FAILS=1 deploy
+check "failed build: exits non-zero" [ "$RC" -ne 0 ]
+check "failed build: live unchanged" equals "$(live_release)" "aaa1111"
+check "failed build: current.txt unchanged" equals "$(cat "$BASE/current.txt")" "aaa1111"
+check "failed build: temporary folder removed" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
+check "failed build: no release folder" [ ! -e "$BASE/releases/bbb2222" ]
+check "failed build: no migrations" lacks "$WORK/fake.log" "schema:migrate"
+check "failed build: status names the step" equals "$(status result)|$(status step)|$(status release)" "failed|composer install|bbb2222"
+check "failed build: reported once" equals "$(reports)" 1
+REPORT=$(last_report)
+check "report: class" equals "$(jq -r '.events[0].exceptions[0].errorClass' "$REPORT")" "DeploymentFailed"
+check "report: the step is the context" equals "$(jq -r '.events[0].context' "$REPORT")" "composer install"
+check "report: grouped by class and step" equals "$(jq -r '.events[0].groupingHash' "$REPORT")" "DeploymentFailed:composer install"
+check "report: target and live releases" equals "$(jq -r '.events[0].metaData.deployment | .target_release + "|" + .live_release' "$REPORT")" "bbb2222|aaa1111"
+check "report: carries the output" grep -q "could not be resolved" <<< "$(jq -r '.events[0].metaData.deployment.output' "$REPORT")"
+check "report: no token in it" lacks "$REPORT" "ghp_abcdefghij"
+check "report: says it reported" contains "$WORK/out" "Reported to BugSnag"
+
+FAKE_COMPOSER_FAILS=1 deploy
+check "same failure again: not reported again" equals "$(reports)" 1
+check "same failure again: still fails" [ "$RC" -ne 0 ]
+
+# The report window: a failure reported over a day ago is reported again.
+sed -i 's/^reported_at=.*/reported_at=1/' "$BASE/deploy-status"
+FAKE_NOTIFY_FAILS=1 FAKE_COMPOSER_FAILS=1 deploy
+check "unreachable BugSnag: says so" contains "$WORK/out" "could not report this failure"
+check "unreachable BugSnag: exit code unchanged" equals "$RC" 1
+FAKE_COMPOSER_FAILS=1 deploy
+check "a day later: reported again" equals "$(reports)" 2
+
+# --- 4. The next run retries it ---
+deploy
+check "retry: exits 0" equals "$RC" 0
+check "retry: live is the new release" equals "$(live_release)" "bbb2222"
+
+# --- 5. Manual lock ---
+make_release ccc3333
+touch "$BASE/deploy.lock"
+deploy
+check "locked: exits 0" equals "$RC" 0
+check "locked: says so" contains "$WORK/out" "Deployment is MANUALLY locked"
+check "locked: live unchanged" equals "$(live_release)" "bbb2222"
+check "locked: GitHub is not asked" lacks "$WORK/fake.log" "curl"
+rm "$BASE/deploy.lock"
+
+# --- 6. Another run holds deploy.mutex ---
+exec 9> "$BASE/deploy.mutex"
+flock -n 9
+deploy
+check "busy: exits 99" equals "$RC" 99
+check "busy: live unchanged" equals "$(live_release)" "bbb2222"
+flock -u 9
+exec 9>&-
+
+# --- 7. Pruning keeps KEEP_RELEASES ---
+deploy
+make_release ddd4444
+deploy
+make_release fff6666
+deploy
+check "prune: live is the newest" equals "$(live_release)" "fff6666"
+# KEEP_RELEASES counts the releases kept besides the live one.
+check "prune: live and three more kept" equals "$(find "$BASE/releases" -mindepth 1 -maxdepth 1 -type d | wc -l)" 4
+check "prune: the oldest went" [ ! -e "$BASE/releases/aaa1111" ]
+check "prune: the previous is kept" [ -d "$BASE/releases/ddd4444" ]
+
+# --- 8. A release deleted on GitHub: the previous one is re-used, without a build ---
+point_latest_at ddd4444
+rm "$WORK/tarballs/ddd4444.tar.gz"
+deploy
+check "global rollback: exits 0" equals "$RC" 0
+check "global rollback: live is the older release" equals "$(live_release)" "ddd4444"
+check "global rollback: re-uses the folder" contains "$WORK/out" "Release directory for ddd4444 already exists. Re-using."
+check "global rollback: builds nothing" lacks "$WORK/fake.log" "composer"
+check "global rollback: the newer folder is kept" [ -d "$BASE/releases/fff6666" ]
+
+# --- 9. Maintenance locks carry over ---
+touch "$BASE/releases/ddd4444/.maintenance.school.test"
+make_release eee5555
+deploy
+check "maintenance: the closed school stays closed" [ -f "$BASE/releases/eee5555/.maintenance.school.test" ]
+
+# --- 10. A step that fails part-way (a corrupt archive) stops the run ---
+echo "not a tarball" > "$WORK/tarballs/ggg7777.tar.gz"
+point_latest_at ggg7777
+BEFORE=$(reports)
+deploy
+check "corrupt archive: a new failure is reported at once" equals "$(reports)" $((BEFORE + 1))
+check "corrupt archive: the step is named" equals "$(jq -r '.events[0].context' "$(last_report)")" "download the release"
+check "corrupt archive: exits non-zero" [ "$RC" -ne 0 ]
+check "corrupt archive: says it failed" contains "$WORK/out" "Deployment FAILED"
+check "corrupt archive: live unchanged" equals "$(live_release)" "eee5555"
+check "corrupt archive: no composer run" lacks "$WORK/fake.log" "composer"
+check "corrupt archive: temporary folder removed" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-*')" ]
+
+# --- 11. secrets.ini is carried, overrides applied, links not copied ---
+echo "google_client_secret = x" > "$BASE/releases/eee5555/secrets.ini"
+mkdir -p "$BASE/override/includes"
+echo "override" > "$BASE/override/includes/site.txt"
+make_release hhh8888
+deploy
+check "carry: exits 0" equals "$RC" 0
+check "carry: secrets.ini carried from live" [ -f "$BASE/releases/hhh8888/secrets.ini" ]
+check "carry: override applied" equals "$(cat "$BASE/releases/hhh8888/includes/site.txt" 2> /dev/null)" "override"
+check "carry: the configuration is still a link" [ -L "$BASE/releases/hhh8888/config.school.test.ini" ]
+
+# --- 12. OPcache reset failing after the switch is a warning; drift is reported in the log ---
+make_release iii9999
+echo "# changed" >> "$WORK/installed-reset_opcache.sh"
+FAKE_OPCACHE_FAILS=1 FAKE_SUDO_RULES="    ($(id -un)) NOPASSWD: $WORK/installed-reset_opcache.sh" deploy
+check "opcache: exits 0" equals "$RC" 0
+check "opcache: warns" contains "$WORK/out" "Warning: OPcache reset failed, continuing..."
+check "opcache: the queue still restarts" contains "$WORK/fake.log" "php iii9999 queue:restart --all-tenants"
+check "opcache: the clean-up still runs" contains "$WORK/out" "Cleaning up old releases..."
+check "drift: the changed copy is named" contains "$WORK/out" "installed-reset_opcache.sh differs from"
+check "drift: the sudoers rule is found" lacks "$WORK/out" "no sudoers rule"
+make_release jjj0000
+cp "$ROOT/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
+FAKE_SUDO_RULES="    (someone-else) NOPASSWD: $WORK/installed-reset_opcache.sh" deploy
+check "drift: a rule for another user is named" contains "$WORK/out" "no sudoers rule lets this user run"
+check "drift: an unchanged copy is not named" lacks "$WORK/out" "differs from"
+check "drift: never fails the run" equals "$RC" 0
+
+echo
+if [ "$FAILS" -gt 0 ]; then
+    echo "$FAILS test(s) failed."
+    exit 1
+fi
+echo "All tests passed."

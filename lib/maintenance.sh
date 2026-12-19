@@ -157,13 +157,25 @@ cron_deploy_scripts ()
 }
 
 # deploy_script_carries_locks <deploy.sh>: exit 0 when the file exists, calls
-# carry_maintenance_locks on a line that is not a comment, and its lib/maintenance.sh defines it.
+# carry_maintenance_locks on a line that is not a comment (in deploy.sh itself, or since the steps
+# moved there, in the lib/release.sh it loads), and its lib/maintenance.sh defines it.
 deploy_script_carries_locks ()
 {
-    local script="$1" lib
-    lib="$(dirname "$script")/lib/maintenance.sh"
+    local script="$1" lib dir file found=""
+    dir="$(dirname "$script")"
+    lib="$dir/lib/maintenance.sh"
     [ -f "$script" ] && [ -f "$lib" ] || return 1
-    grep -vE '^[[:space:]]*#' "$script" | grep -qE '(^|[[:space:];&|])carry_maintenance_locks([[:space:]]|$)' || return 1
+    for file in "$script" "$dir/lib/release.sh"; do
+        [ -f "$file" ] || continue
+        # lib/release.sh counts only when this deploy.sh loads it.
+        if [ "$file" != "$script" ] && ! grep -vE '^[[:space:]]*#' "$script" | grep -qF 'release.sh'; then
+            continue
+        fi
+        if grep -vE '^[[:space:]]*#' "$file" | grep -qE '(^|[[:space:];&|])carry_maintenance_locks([[:space:]]|$)'; then
+            found=1
+        fi
+    done
+    [ -n "$found" ] || return 1
     grep -qE '^[[:space:]]*carry_maintenance_locks[[:space:]]*\(\)' "$lib"
 }
 
