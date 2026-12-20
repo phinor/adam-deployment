@@ -440,11 +440,42 @@ check "checks: nothing new, all three asked" equals "$(grep -c 'releases/latest'
 check "checks: a minute apart (here a second)" [ $(($(date +%s) - START)) -ge 2 ]
 check "checks: quiet" equals "$(cat "$WORK/out")" ""
 
-# --- 15. GitHub answering an error fails the check ---
-FAKE_API_STATUS=502 deploy
-check "API error: exits non-zero" [ "$RC" -ne 0 ]
-check "API error: names the status" contains "$WORK/out" "HTTP 502"
-check "API error: live unchanged" equals "$(live_release)" "lll2222"
+# --- 15. GitHub not answering is tried again, and fails the run only after half an hour ---
+BEFORE=$(reports)
+CHECKS=3 FAKE_API_STATUS=502 deploy
+check "GitHub down: exits 0" equals "$RC" 0
+check "GitHub down: the run's other checks still ask" equals "$(grep -c 'releases/latest' "$WORK/fake.log")" 3
+check "GitHub down: one line a check in the log" equals "$(grep -c 'HTTP 502' "$WORK/out")|$(wc -l < "$WORK/out")" "3|3"
+check "GitHub down: not reported" equals "$(reports)" "$BEFORE"
+check "GitHub down: not a failed run" equals "$(status result)" "current"
+check "GitHub down: live unchanged" equals "$(live_release)" "lll2222"
+check "GitHub down: its start is recorded" [ -n "$(status github_down_since)" ]
+
+deploy
+check "GitHub back: the outage is cleared" equals "$(status github_down_since)" ""
+
+# 000: curl could not connect at all.
+FAKE_API_STATUS=000 deploy
+check "unreachable: exits 0" equals "$RC" 0
+check "unreachable: not reported" equals "$(reports)" "$BEFORE"
+
+FAKE_API_STATUS=502 DEPLOY_NOW=1 deploy
+check "DEPLOY_NOW, GitHub down: fails at once" [ "$RC" -ne 0 ]
+BEFORE=$(reports)
+
+sed -i -e 's/^github_down_since=.*/github_down_since=1/' -e '/^reported_/d' "$BASE/deploy-status"
+CHECKS=3 FAKE_API_STATUS=502 deploy
+check "long outage: exits non-zero" [ "$RC" -ne 0 ]
+check "long outage: names the status" contains "$WORK/out" "HTTP 502"
+check "long outage: reported" equals "$(reports)" $((BEFORE + 1))
+check "long outage: live unchanged" equals "$(live_release)" "lll2222"
+deploy
+
+# An answer that will not change by itself (a bad token) fails at once.
+FAKE_API_STATUS=401 deploy
+check "API refusal: exits non-zero" [ "$RC" -ne 0 ]
+check "API refusal: names the status" contains "$WORK/out" "HTTP 401"
+check "API refusal: live unchanged" equals "$(live_release)" "lll2222"
 
 # --- 16. A release with a build installs it, without composer ---
 make_build bbb7777

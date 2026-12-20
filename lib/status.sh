@@ -8,6 +8,8 @@
 #   release        the release the run was installing
 #   step           the step that failed (failed only)
 #   exit_code      the run's exit code (failed only)
+#   github_down_since
+#                  when GitHub stopped answering the release check; empty while it answers
 #   reported_class, reported_step, reported_release, reported_at
 #                  the failure last sent to BugSnag, so the same one is not sent every run
 
