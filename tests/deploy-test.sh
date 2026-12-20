@@ -547,6 +547,39 @@ cli rollback 26.12.1 --yes
 check "calver: rollback by number" equals "$(live_release)" "26.12.1"
 cli unlock
 
+# --- 22. An old release holding files the deploy user cannot delete (a root-owned ACME challenge) ---
+# A folder without write permission stands in for another user's: rm fails on both alike.
+OLD=$(find "$BASE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -n | head -n 1 | cut -d' ' -f2)
+touch -r "$BASE/releases/$OLD" "$WORK/old-mtime"
+mkdir -p "$BASE/releases/$OLD/public/.well-known/acme-challenge"
+touch "$BASE/releases/$OLD/public/.well-known/acme-challenge/token"
+chmod 555 "$BASE/releases/$OLD/public/.well-known/acme-challenge"
+# Adding public/ made the folder the newest; pruning goes by age.
+touch -r "$WORK/old-mtime" "$BASE/releases/$OLD"
+BEFORE=$(reports)
+make_release mmm3333
+deploy
+check "undeletable: exits 0, the release is live" equals "$RC|$(live_release)" "0|mmm3333"
+check "undeletable: not reported as a failed deployment" equals "$(reports)" "$BEFORE"
+check "undeletable: the live link is still validated" contains "$WORK/out" "Live symlink is valid"
+check "undeletable: warns, naming what is left" contains "$WORK/out" "Warning: could not delete all of $BASE/releases/tmp-pruned-$OLD-"
+check "undeletable: no longer a release" [ ! -e "$BASE/releases/$OLD" ]
+make_release nnn4444
+deploy
+check "undeletable: the remains take no kept release's place" \
+    equals "$(find "$BASE/releases" -mindepth 1 -maxdepth 1 -type d ! -name 'tmp-*' | wc -l)" 4
+check "undeletable: tried again, and warned about again" contains "$WORK/out" "Warning: could not delete all of"
+chmod -R u+w "$BASE/releases"
+# What pruning left before it renamed first: the release's own name, newest, without its code.
+mkdir -p "$BASE/releases/0ld0000/public/.well-known"
+cli rollback --yes
+check "undeletable: rollback skips a release without its code" equals "$RC|$(live_release)" "0|mmm3333"
+cli unlock
+rm -r "$BASE/releases/0ld0000"
+make_release ooo5555
+deploy
+check "undeletable: the remains go once they can be deleted" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-pruned-*')" ]
+
 echo
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS test(s) failed."
