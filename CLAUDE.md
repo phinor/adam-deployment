@@ -49,7 +49,7 @@ Cron (*/5) → git pull → deploy.sh
      link school configurations from configs/ (sync-configs.sh), run migrations
   7. Atomic move to releases/{tag}/, refresh configuration links, symlink live → releases/{tag}/
   8. Reset OPcache, update current.txt
-  9. Prune old releases beyond KEEP_RELEASES
+  9. Prune old releases beyond KEEP_RELEASES (renamed to releases/tmp-pruned-* first; what cannot be deleted is a warning)
 ```
 
 Runtime directory layout at `$APP_BASE_DIR`:

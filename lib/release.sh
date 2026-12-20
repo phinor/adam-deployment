@@ -524,17 +524,32 @@ activate_release ()
     php "$LIVE_LINK/adam" queue:restart --all-tenants || echo "Warning: Queue worker restart encountered an error, but continuing deployment..."
 }
 
-# prune_releases: keeps the live release and the KEEP_RELEASES newest others.
+# prune_releases: keeps the live release and the KEEP_RELEASES newest others. Never fails the run:
+# the new release is already live.
+#
+# An old release can hold files the deploy user may not delete, such as a certificate challenge root
+# wrote under public/.well-known. rm then deletes the rest and makes the folder the newest, so under
+# its own name it would be what a rollback activates. It is renamed first, and what is left is tried
+# again by every later deployment.
 prune_releases ()
 {
+    local dir
     echo "Cleaning up old releases..."
     # Release folders are named by release tag (or tmp-<tag>-<time>), so ls is safe here. grep
     # finds nothing when the live release is the only one, which is not a failure.
     # shellcheck disable=SC2010,SC2012
     ls -1dt "$RELEASES_DIR"/* \
-        | { grep -vF "$NEW_RELEASE_PATH" || true; } \
+        | { grep -vxF "$NEW_RELEASE_PATH" | grep -vF "$RELEASES_DIR/tmp-pruned-" || true; } \
         | tail -n +$((KEEP_RELEASES + 1)) \
-        | xargs -r rm -rf
+        | while IFS= read -r dir; do
+            mv -T "$dir" "$RELEASES_DIR/tmp-pruned-$(basename "$dir")-$(date +%s)" \
+                || echo "Warning: could not rename $dir to delete it, so it is kept."
+        done
+
+    for dir in "$RELEASES_DIR"/tmp-pruned-*; do
+        [ -d "$dir" ] || continue
+        rm -rf "$dir" || echo "Warning: could not delete all of $dir, continuing. Delete it as root: sudo rm -rf $dir"
+    done
 }
 
 # validate_live_link: fails the run, loudly, if live does not lead to a folder.
@@ -554,7 +569,8 @@ validate_live_link ()
 }
 
 # previous_release: prints the name of the newest kept release other than the live one, or
-# nothing. Temporary build folders are not releases.
+# nothing. Temporary build folders are not releases, nor is a folder without ADAM's code (what
+# pruning left of a release it could not delete, before it renamed them first).
 previous_release ()
 {
     local live dir
@@ -564,7 +580,7 @@ previous_release ()
     ls -1t "$RELEASES_DIR" 2> /dev/null | while IFS= read -r dir; do
         case "$dir" in tmp-*) continue ;; esac
         [ "$dir" != "$live" ] || continue
-        [ -d "$RELEASES_DIR/$dir" ] || continue
+        [ -f "$RELEASES_DIR/$dir/adam" ] || continue
         echo "$dir"
         break
     done
