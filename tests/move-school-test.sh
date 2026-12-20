@@ -220,7 +220,7 @@ mkdir -p "$SRC/srv/adam/configs" "$SRC/var/webdata/adam/school/docrep/thumbs" \
     "$SRC/var/webdata/adam/school/docrep/externalupload" "$SRC/var/webdata/adam/school/backup"
 cat > "$SRC/srv/adam/configs/config.$DOMAIN.ini" <<INI
 [database]
-db_host = "mysql1.example.org"
+db_host = "db1.example.org"
 db_name = "adam_school"
 db_user = "adam_school"
 db_pass = "Pw-secret_42"
@@ -248,7 +248,7 @@ inspect_fixture ()
 protocol=1
 config=/srv/adam/configs/config.$DOMAIN.ini
 keyring=
-db_host=mysql1.example.org
+db_host=db1.example.org
 db_name=adam_school
 db_local=no
 store_documents_root=/var/webdata/adam/school/docrep/

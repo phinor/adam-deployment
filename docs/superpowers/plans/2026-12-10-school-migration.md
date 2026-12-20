@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Two operator scripts in adam-deployment, `move-database.sh` and `move-school.sh`, that move a school's local database to mysql1/mysql3 and a school's web side to another server, plus the `deploy.sh` and ADAM changes they depend on.
+**Goal:** Two operator scripts in adam-deployment, `move-database.sh` and `move-school.sh`, that move a school's local database to db1/db2 and a school's web side to another server, plus the `deploy.sh` and ADAM changes they depend on.
 
 **Architecture:** Shared Bash libraries in `lib/` (ini editing, state, MySQL access, closing and opening a school). `move-database.sh` runs on the school's current server. `move-school.sh` runs on the destination and drives `migrate-source.sh` on the source over SSH, copying files with rsync in a warm pass and a final pass. ADAM gains `schema:refresh`, which rebuilds views and change-logging triggers on demand.
 
@@ -119,7 +119,7 @@ Ships on its own: every source server needs it before a move.
 - `is_local_db_host <host>` → exit 0 for `localhost`, `127.*`, `::1`, an empty host, a host equal to `hostname`/`hostname -f`, or one that `getent ahosts` resolves to an address in `hostname -I` or `127.*`.
 - `state_init <domain> <script>` (file `$APP_BASE_DIR/migrations/<domain>.<script>.state`, folder 0700), `step <name> <function> [args...]` (runs the function unless `<name>` is a line in the state file, then appends it), `state_reset`.
 
-- [ ] **Step 1: Write the failing tests**, including the Review Focus cases: a password with `$`, `=`, `!`, `@`, `^` round-trips through `ini_set` then `ini_get`; a value containing `"` is refused and the file is unchanged; `settings[docrep_location]=/x/` is read by key `settings [ docrep_location ]` and rewritten in place (line count unchanged); `ini_set` keeps mode 640; `is_local_db_host` with `$(hostname)` → 0, with `mysql1.invalid` → 1; `step` runs a function once across two calls; `state_reset` lets it run again.
+- [ ] **Step 1: Write the failing tests**, including the Review Focus cases: a password with `$`, `=`, `!`, `@`, `^` round-trips through `ini_set` then `ini_get`; a value containing `"` is refused and the file is unchanged; `settings[docrep_location]=/x/` is read by key `settings [ docrep_location ]` and rewritten in place (line count unchanged); `ini_set` keeps mode 640; `is_local_db_host` with `$(hostname)` → 0, with `db1.invalid` → 1; `step` runs a function once across two calls; `state_reset` lets it run again.
 - [ ] **Step 2: Run** `bash tests/common-test.sh`. Expected: FAIL.
 - [ ] **Step 3: Implement** `lib/common.sh` and the `new_school.sh` change.
 - [ ] **Step 4: Run** `bash tests/common-test.sh`, `bash -n serverconfig/new_school.sh`. Expected: pass.
@@ -168,7 +168,7 @@ Ships on its own: every source server needs it before a move.
   - `base_tables <options-file> <db>` → base table names, one per line, sorted (`information_schema.TABLES`, `TABLE_TYPE = 'BASE TABLE'`).
   - `table_counts <options-file> <db>` → `<table> <COUNT(*)>` lines, sorted.
 
-- [ ] **Step 1: Write the failing tests** (no server needed): options file is 0600 and its password line round-trips a password containing `$`, `!`, `\` and `#`; `mysql_seen_address "ERROR 1045 (28000): Access denied for user 'adam_x'@'102.130.112.19' (using password: YES)"` → `102.130.112.19`; text without the pattern → exit 1; the temp folder is gone after the test's subshell exits.
+- [ ] **Step 1: Write the failing tests** (no server needed): options file is 0600 and its password line round-trips a password containing `$`, `!`, `\` and `#`; `mysql_seen_address "ERROR 1045 (28000): Access denied for user 'adam_x'@'203.0.113.19' (using password: YES)"` → `203.0.113.19`; text without the pattern → exit 1; the temp folder is gone after the test's subshell exits.
 - [ ] **Step 2: Run** `bash tests/mysql-test.sh`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `bash tests/mysql-test.sh`. Expected: pass. If the development machine's MySQL accepts a login (`config.test.ini` credentials), also check `base_tables` and `table_counts` against `adam_test` by hand and note the result in the commit message.
@@ -196,7 +196,7 @@ mysqldump --defaults-extra-file=<src> --single-transaction --skip-triggers --no-
 
 The new password is set once (`generate_password`), kept in a variable, written into a 0600 file in `$APP_BASE_DIR/migrations/` until the configuration is rewritten (so a re-run after a failure reuses it), then deleted. The configuration copy goes to `$CONFIGS_DIR/replaced/config.<domain>.ini.<timestamp>`. Unencrypted target connection: prompt, and only `yes` carries on. After opening, `health:check --deep` failing prints its output and a warning; the script still exits 0. Last, print the clean-up SQL (`DROP DATABASE`, `DROP USER` for the local database).
 
-- [ ] **Step 1: Write the failing tests** with `APP_BASE_DIR` pointing at a temporary layout and a fake `ADAM_CMD`: unknown option → exit 2 and usage; missing configuration → exit 1 naming the file; `db_host = mysql1.invalid` → exit 1 saying the database is not local; `db_name` in a fixture `db_mirrors.php` → exit 1 naming St Peter's-style mirroring; fake `help` output without `schema:refresh` → exit 1 naming the ADAM release needed. Run as non-root with a `MOVE_ALLOW_NON_ROOT=1` test switch.
+- [ ] **Step 1: Write the failing tests** with `APP_BASE_DIR` pointing at a temporary layout and a fake `ADAM_CMD`: unknown option → exit 2 and usage; missing configuration → exit 1 naming the file; `db_host = db1.invalid` → exit 1 saying the database is not local; `db_name` in a fixture `db_mirrors.php` → exit 1 naming St Peter's-style mirroring; fake `help` output without `schema:refresh` → exit 1 naming the ADAM release needed. Run as non-root with a `MOVE_ALLOW_NON_ROOT=1` test switch.
 - [ ] **Step 2: Run** `bash tests/move-database-test.sh`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the test and `bash -n move-database.sh`. Expected: pass.
@@ -255,5 +255,5 @@ How it reaches the source: `remote_tty <args>` = `sudo -u "$SUDO_USER" ssh -t <f
 - Create: `docs/school-move-rehearsal.md` (the checklist below, with results filled in)
 
 - [ ] **Step 1: Update `CLAUDE.md` and `README.md`.**
-- [ ] **Step 2: Write the rehearsal checklist**: two scratch machines built with `install_base.sh` + `install_web.sh`, one scratch school made with `new_school.sh` on a local database, a few documents and one legacy key folder. Run `move-database.sh` to mysql1 into a scratch database name; then `move-school.sh` to the second machine; then `--abort` on a second run before DNS; check `prepare`/`retire`/`finish` leave no sudoers file; check that a `deploy.sh` run on the source while closed keeps the school closed. Record each result.
+- [ ] **Step 2: Write the rehearsal checklist**: two scratch machines built with `install_base.sh` + `install_web.sh`, one scratch school made with `new_school.sh` on a local database, a few documents and one legacy key folder. Run `move-database.sh` to db1 into a scratch database name; then `move-school.sh` to the second machine; then `--abort` on a second run before DNS; check `prepare`/`retire`/`finish` leave no sudoers file; check that a `deploy.sh` run on the source while closed keeps the school closed. Record each result.
 - [ ] **Step 3: Commit** the documentation. The rehearsal itself is run with the operator; its results are committed in the same file afterwards.

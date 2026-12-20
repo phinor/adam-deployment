@@ -1,5 +1,5 @@
 #!/bin/bash
-# Moves a school's local MySQL database to a database server (mysql1, mysql3) and points the
+# Moves a school's local MySQL database to a database server (db1, db2) and points the
 # school's configuration at it. Run as root on the server that hosts the school.
 #
 #   sudo ./move-database.sh <domain> <mysql-server> [--name <db-and-user-name>] [--restart]
@@ -26,7 +26,7 @@ usage ()
 Usage: sudo $0 <domain> <mysql-server> [--name <db-and-user-name>] [--restart]
 
   <domain>        the school, for example school.adam.co.za
-  <mysql-server>  the database server to move to, for example mysql1.adam.co.za
+  <mysql-server>  the database server to move to, for example db1.example.org
   --name          database and user name on the target (default: the current database name
                   and user name)
   --restart       forget the steps already done and start over
