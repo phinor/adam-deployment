@@ -18,15 +18,15 @@ Run this with the operator on scratch machines before the first real move. Write
 
 ## Database move
 
-- [ ] On A: `sudo ./move-database.sh <domain> mysql1.adam.co.za --name scratchdb`
+- [ ] On A: `sudo ./move-database.sh <domain> db1.example.org --name scratchdb`
   Look for: SQL printed for the database and user; row counts equal; `schema:refresh` passes; the school opens on
-  mysql1; the TLS or "type yes" prompt appears as expected.
+  db1; the TLS or "type yes" prompt appears as expected.
   Result:
 - [ ] Break a step on purpose (create the user with the wrong password), then run the same command again.
   Look for: the school stays closed; the second run resumes at the failed step.
   Result:
 - [ ] Open the school in a browser and save a record.
-  Look for: the write reaches mysql1, not the old local database.
+  Look for: the write reaches db1, not the old local database.
   Result:
 
 ## Web move

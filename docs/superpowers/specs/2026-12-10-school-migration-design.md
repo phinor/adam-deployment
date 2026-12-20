@@ -15,7 +15,7 @@ Two moves have to become routine:
    server will accept inbound SSH from the destination for the day of the move.
 
 Most schools on the containers keep their database on the web server itself. Moving the database to
-mysql1 or mysql3 first, while the school stays where it is, makes the web move small: only files and
+db1 or db2 first, while the school stays where it is, makes the web move small: only files and
 configuration travel, and the database does not move a second time.
 
 ## Goals
@@ -85,7 +85,7 @@ configuration travel, and the database does not move a second time.
   (`SchemaVersion::runSchemaUpdateWork ()`), never when the schema is up to date; otherwise only the daily
   cron job and `Data`'s rescue after a failed query do. Opening a school before the triggers exist would
   leave its changes out of the change log. No command runs that rebuild today, so this work adds one to
-  ADAM (below). Schools already on mysql1 show that the school's own user may create triggers there.
+  ADAM (below). Schools already on db1 show that the school's own user may create triggers there.
 - **St Peter's three databases mirror each other.** `database/db_mirrors.php` makes `adam_stpeters_boys` and
   `adam_stpeters_girls` views onto tables in `adam_stpeters_ap`. Moved one at a time, the views break. Both
   scripts refuse a database whose name appears in the live release's `database/db_mirrors.php`, as a
@@ -138,10 +138,10 @@ Cloud machines run Apache, built by `install_web.sh` (decided 2026-12-10).
 - `lib/mysql.sh`: writes the school's credentials to a 0600 options file in a private temporary folder,
   removed on exit (trap); every `mysql`/`mysqldump` call uses `--defaults-extra-file`, so no password is on
   a command line or in `ps`.
-- **TLS**: undecided whether mysql1 and mysql3 offer it. Every connection to them uses
+- **TLS**: undecided whether db1 and db2 offer it. Every connection to them uses
   `--ssl-mode=PREFERRED`, and `move-database.sh` reports whether its connection was encrypted
   (`Ssl_cipher`). An unencrypted connection needs the operator to type `yes` to carry on. Before the first
-  self-hosted school, check mysql1 and mysql3 for TLS; if they offer it, that school's configuration gets
+  self-hosted school, check db1 and db2 for TLS; if they offer it, that school's configuration gets
   `db_secure` and `db_ca`.
 - **"Local database"** means `db_host` is `localhost`, `127.0.0.1`, `::1`, or a name or address that
   resolves to one of the server's own addresses (`hostname -I`, `hostname -f`). mysql2, an alias of
@@ -268,9 +268,9 @@ school closed. `migrate-source.sh inspect` reports whether the source's `deploy.
 
 ### Self-hosted schools
 
-The same two scripts. The school first runs `move-database.sh` on its own server; mysql1 or mysql3 must
+The same two scripts. The school first runs `move-database.sh` on its own server; db1 or db2 must
 accept a connection from the school's public address (firewall). Run `move-school.sh` the same day, so the
-school does not run across the internet against mysql1 for longer than needed. See TLS above. Then `move-school.sh` runs on the cloud machine with `--from` naming the
+school does not run across the internet against db1 for longer than needed. See TLS above. Then `move-school.sh` runs on the cloud machine with `--from` naming the
 school's server, which allows SSH from the cloud machine for the day. Their document folder is wherever
 their ADAM resolves it.
 

@@ -70,7 +70,7 @@ run_script ()
 
 # --- 1. Arguments ---
 new_case
-run_script "$DOMAIN" mysql1 --bogus
+run_script "$DOMAIN" db1 --bogus
 check "unknown option exits 2" [ "$STATUS" -eq 2 ]
 check "unknown option prints usage" contains "$OUT" "Usage"
 check "usage advises tmux" contains "$OUT" "tmux"
@@ -78,14 +78,14 @@ check "usage advises tmux" contains "$OUT" "tmux"
 run_script "$DOMAIN"
 check "missing server exits 2" [ "$STATUS" -eq 2 ]
 
-run_script "$DOMAIN" mysql1 --name "bad name;"
+run_script "$DOMAIN" db1 --name "bad name;"
 check "invalid --name exits 2" [ "$STATUS" -eq 2 ]
 
 # --- 2. Not root ---
 if [ "$(id -u)" -ne 0 ]; then
     new_case
     OUT="$BASE/out.txt"
-    APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" bash "$SCRIPT" "$DOMAIN" mysql1 > "$OUT" 2>&1 < /dev/null
+    APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/fake-adam" bash "$SCRIPT" "$DOMAIN" db1 > "$OUT" 2>&1 < /dev/null
     STATUS=$?
     check "non-root exits 1" [ "$STATUS" -eq 1 ]
     check "non-root says root is needed" contains "$OUT" "root"
@@ -94,32 +94,32 @@ fi
 # --- 3. Missing configuration ---
 new_case
 rm "$BASE/configs/config.$DOMAIN.ini"
-run_script "$DOMAIN" mysql1
+run_script "$DOMAIN" db1
 check "missing configuration exits 1" [ "$STATUS" -eq 1 ]
 check "missing configuration names the file" contains "$OUT" "config.$DOMAIN.ini"
 
 # --- 4. Database not local ---
-new_case mysql1.invalid
-run_script "$DOMAIN" mysql1
+new_case db1.invalid
+run_script "$DOMAIN" db1
 check "remote database exits 1" [ "$STATUS" -eq 1 ]
 check "remote database says not local" contains "$OUT" "not local"
 
 # --- 5. Mirrored database ---
 new_case localhost school_db
 echo '<?php return ["school_db" => ["other_db"]];' > "$BASE/live/database/db_mirrors.php"
-run_script "$DOMAIN" mysql1
+run_script "$DOMAIN" db1
 check "mirrored database exits 1" [ "$STATUS" -eq 1 ]
 check "mirrored database names mirroring" contains "$OUT" "mirror"
 
 # --- 6. ADAM release without schema:refresh ---
 new_case
-FAKE_HELP="$WORK/help-bad" run_script "$DOMAIN" mysql1
+FAKE_HELP="$WORK/help-bad" run_script "$DOMAIN" db1
 check "old ADAM exits 1" [ "$STATUS" -eq 1 ]
 check "old ADAM names schema:refresh" contains "$OUT" "schema:refresh"
 
 # --- 7. Checks pass, then the source login fails ---
 new_case
-run_script "$DOMAIN" mysql1
+run_script "$DOMAIN" db1
 check "reaches the source login and exits 1" [ "$STATUS" -eq 1 ]
 check "names the source database login" contains "$OUT" "source database"
 check "leaves no password file" [ -z "$(ls "$BASE/migrations" 2> /dev/null | grep password)" ]
@@ -181,7 +181,7 @@ rerun ()
     APP_BASE_DIR="$BASE" ADAM_CMD="$WORK/rbin/fake-adam-log" MOVE_ALLOW_NON_ROOT=1 \
         MIGRATE_POLL_SECONDS=1 MIGRATE_DRAIN_GRACE_SECONDS=0 MIGRATE_DRAIN_WAIT_SECONDS=1 \
         PATH="$WORK/rbin:$PATH" \
-        bash "$SCRIPT" "$DOMAIN" mysql1 > "$OUT" 2>&1 < /dev/null
+        bash "$SCRIPT" "$DOMAIN" db1 > "$OUT" 2>&1 < /dev/null
     STATUS=$?
 }
 
@@ -194,7 +194,7 @@ check "re-run opens the school" contains "$BASE/adam.log" "maintenance:disable"
 if [ "$(head -n 1 "$BASE/order.log")" = "drain" ] && contains "$BASE/order.log" "dump"; then pass "requests are drained before the dump"; else fail "requests are drained before the dump"; fi
 check "the dump is in utf8mb4" contains "$BASE/dump.log" "--default-character-set=utf8mb4"
 CONF="$BASE/configs/config.$DOMAIN.ini"
-check "the configuration points at the target" contains "$CONF" 'db_host = "mysql1"'
+check "the configuration points at the target" contains "$CONF" 'db_host = "db1"'
 check "the configuration keeps its mode" [ "$(stat -c %a "$CONF")" = "640" ]
 if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then pass "the configuration is a file, not a link"; else fail "the configuration is a file, not a link"; fi
 check "nothing is created in configs/replaced" [ ! -e "$BASE/configs/replaced" ]

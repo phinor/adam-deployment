@@ -138,13 +138,13 @@ fails "ini_get ignores comments" ini_get "$INI" comment
 CINI="$WORK/comments.ini"
 cat > "$CINI" <<'INIEOF'
 [database]
-db_host = mysql1.example.org ; moved 2026-12-10
+db_host = db1.example.org ; moved 2026-12-10
 db_name = adam_x;old
 db_pass = "a;b" ; the password
 db_user = 'raw;user' ; single quotes
 db_port =   3306   
 INIEOF
-check "ini_get drops a trailing comment from an unquoted value" equals "$(ini_get "$CINI" db_host)" "mysql1.example.org"
+check "ini_get drops a trailing comment from an unquoted value" equals "$(ini_get "$CINI" db_host)" "db1.example.org"
 check "ini_get cuts an unquoted value at the first semicolon" equals "$(ini_get "$CINI" db_name)" "adam_x"
 check "ini_get keeps a semicolon inside double quotes, drops the comment" equals "$(ini_get "$CINI" db_pass)" "a;b"
 check "ini_get keeps a semicolon inside single quotes, drops the comment" equals "$(ini_get "$CINI" db_user)" "raw;user"
@@ -229,7 +229,7 @@ check "127.0.0.1 is local" is_local_db_host 127.0.0.1
 check "::1 is local" is_local_db_host ::1
 check "empty is local" is_local_db_host ""
 check "the host's own name is local" is_local_db_host "$(hostname)"
-fails "an unknown name is not local" is_local_db_host mysql1.invalid
+fails "an unknown name is not local" is_local_db_host db1.invalid
 fails "a foreign address is not local" is_local_db_host 203.0.113.9
 
 # --- 8. state and step ---

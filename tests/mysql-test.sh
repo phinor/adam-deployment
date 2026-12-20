@@ -42,8 +42,8 @@ check "ssl option is in the file" \
     [ "$(my_print_defaults --defaults-extra-file="$FILE" client | grep -c -E '^--ssl')" = "1" ]
 
 # --- 2. mysql_seen_address ---
-ERR="ERROR 1045 (28000): Access denied for user 'adam_x'@'102.130.112.19' (using password: YES)"
-check "seen address is parsed" [ "$(mysql_seen_address "$ERR")" = "102.130.112.19" ]
+ERR="ERROR 1045 (28000): Access denied for user 'adam_x'@'203.0.113.19' (using password: YES)"
+check "seen address is parsed" [ "$(mysql_seen_address "$ERR")" = "203.0.113.19" ]
 check "text without the pattern fails" bash -c "source '$ROOT/lib/mysql.sh'; ! mysql_seen_address 'Unknown database x'"
 
 # --- 3. Temp folder cleanup with the caller's own trap ---

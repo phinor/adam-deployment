@@ -172,7 +172,7 @@ what state the school is in. Run the same command again to resume at the failed 
 - Your SSH key must reach the source server, and your account there must have sudo. `move-school.sh` runs on the
   destination as root (through sudo from your own account) and uses your key to reach the source.
 - This checkout must exist on the source as well. Its `migrate-source.sh` is the source's half of the move.
-- `mysql1` and `mysql3` must accept connections from the address of the server that connects. The scripts use TLS when
+- `db1` and `db2` must accept connections from the address of the server that connects. The scripts use TLS when
   the database server offers it. If it does not, the script asks you to type `yes` before it sends data unencrypted.
 - Run both scripts inside `tmux` or `screen`. The copies can take a long time, and a dropped SSH session stops the move
   part-way.
@@ -182,8 +182,8 @@ what state the school is in. Run the same command again to resume at the failed 
 ### 1. Move the database
 
 ```bash
-sudo ./move-database.sh school.adam.co.za mysql1.adam.co.za
-sudo ./move-database.sh school.adam.co.za mysql3.adam.co.za --name schoolname   # other database and user name
+sudo ./move-database.sh school.adam.co.za db1.example.org
+sudo ./move-database.sh school.adam.co.za db2.example.org --name schoolname   # other database and user name
 ```
 
 Run it as root on the server that hosts the school. The script:
