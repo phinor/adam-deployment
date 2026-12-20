@@ -45,9 +45,12 @@ is_manually_locked ()
 DEPLOY_CHECKS_PER_RUN="${DEPLOY_CHECKS_PER_RUN:-5}"
 DEPLOY_CHECK_INTERVAL="${DEPLOY_CHECK_INTERVAL:-60}"
 
+# How long GitHub may go unanswered before a check that cannot reach it counts as a failure.
+GITHUB_GRACE_SECONDS=1800
+
 # run_checks: checks up to DEPLOY_CHECKS_PER_RUN times, and exits with the outcome: 0 when deployed,
-# current, backing off or manually locked; 99 when another run holds the mutex; otherwise the
-# failing step's exit code. It stops once it has deployed or failed.
+# current, backing off, GitHub briefly down or manually locked; 99 when another run holds the mutex;
+# otherwise the failing step's exit code. It stops once it has deployed or failed.
 run_checks ()
 {
     local start check rc next
@@ -81,7 +84,7 @@ run_checks ()
 # run_check: one check (and deployment, when there is something to deploy) in a subshell holding
 # deploy.mutex. Records the outcome in deploy-status, reports a failure to BugSnag, and returns 0,
 # 99 when another run holds the mutex, or the failing step's exit code. CHECK_RESULT is deployed,
-# current or backing-off after a success.
+# current, backing-off or github-down after a success.
 #
 # A check that finds nothing to do writes nothing to the log: at one a minute, "already up to date"
 # would be 1,440 lines a day. Its time goes into deploy-status instead. Output is written as it
@@ -135,6 +138,9 @@ run_check ()
             # Nothing happened, so nothing is written to the log.
             status_set last_check "$(date +%s)" result current release "$(cat "$RUN_DIR/target" 2> /dev/null || true)" \
                 step "" exit_code "" || true
+        elif [ "$CHECK_RESULT" = "github-down" ]; then
+            # One line, without the banner. The last result stays, and so does last_check.
+            [ "$live" -eq 1 ] || tail -n 1 "$RUN_DIR/output"
         else
             # Backing off: the failure stays the last result.
             status_set last_check "$(date +%s)" || true
@@ -261,6 +267,26 @@ read_github_token ()
     fi
 }
 
+# github_briefly_down <http-code>: exit 0 when the code is one GitHub recovers from by itself (000:
+# no connection, 429, 5xx) and it has gone on for less than GITHUB_GRACE_SECONDS. Records when the
+# outage began; fetch_latest_release clears that at the next 200 or 304. With DEPLOY_NOW=1 somebody is
+# waiting for the outcome, so it is a failure at once.
+github_briefly_down ()
+{
+    local since
+    case "$1" in
+        000 | 429 | 5??) ;;
+        *) return 1 ;;
+    esac
+    [ "${DEPLOY_NOW:-0}" != "1" ] || return 1
+    since=$(status_get github_down_since)
+    if [[ ! "$since" =~ ^[0-9]+$ ]]; then
+        since=$(date +%s)
+        status_set github_down_since "$since"
+    fi
+    [ $(($(date +%s) - since)) -lt "$GITHUB_GRACE_SECONDS" ]
+}
+
 # fetch_latest_release: LATEST_RELEASE_INFO (the API's JSON), TARBALL_URL and LATEST_HASH (the
 # release's tag: a CalVer number such as 26.12.1, or the commit's short hash that older releases
 # carry). The tag is only compared for equality and used as a folder name. Whatever
@@ -305,12 +331,18 @@ fetch_latest_release ()
             fi
             ;;
         *)
+            if github_briefly_down "$code"; then
+                echo "$(date): GitHub answered the release check with HTTP $code; the next check tries again."
+                echo github-down > "$RUN_DIR/result"
+                exit 0
+            fi
             echo "Error: GitHub answered the release check with HTTP $code. Aborting."
             echo "Dumping API response for debugging:" >&2
             cat "$RUN_DIR/latest.json" >&2 2> /dev/null || true
             exit 1
             ;;
     esac
+    [ -z "$(status_get github_down_since)" ] || status_set github_down_since "" || true
 
     TARBALL_URL=$(echo "$LATEST_RELEASE_INFO" | jq -r '.tarball_url')
     if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" == "null" ]; then
