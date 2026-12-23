@@ -16,9 +16,10 @@ set -eo pipefail
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 
-# Set to 1 once every release carries a secrets.ini asset, to refuse releases without one.
+# Every release has carried a secrets.ini asset since 2026-12-18, and ADAM no longer has the secrets in source,
+# so a release without one (and nothing carried from the live release) is refused.
 # shellcheck disable=SC2034 # read by build_release in lib/release.sh
-REQUIRE_SECRETS=0
+REQUIRE_SECRETS=1
 
 # Set to 1 once every release carries an adam-<tag>.tar.gz build, to refuse releases without one
 # (GitHub's tarball and composer install are then no longer used).

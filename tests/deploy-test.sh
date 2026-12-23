@@ -99,6 +99,10 @@ CLONE="$WORK/clone"
 mkdir -p "$CLONE"
 cp -R "$ROOT/deploy.sh" "$ROOT/sync-configs.sh" "$ROOT/fetch-secrets.sh" "$ROOT/restore-school-backup.sh" "$ROOT/tools" "$ROOT/lib" "$ROOT/bin" "$CLONE/"
 cp "$ROOT/tools/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
+# The fake releases carry no secrets.ini asset, so most cases run with the requirement off; the last
+# section turns it back on. fetch-secrets-test.sh covers the asset itself.
+check "secrets: the shipped deploy.sh requires secrets.ini" contains "$CLONE/deploy.sh" "REQUIRE_SECRETS=1"
+sed -i 's/^REQUIRE_SECRETS=1$/REQUIRE_SECRETS=0/' "$CLONE/deploy.sh"
 BASE="$WORK/base"
 echo "secret-token" > "$WORK/token"
 
@@ -579,6 +583,21 @@ rm -r "$BASE/releases/0ld0000"
 make_release ooo5555
 deploy
 check "undeletable: the remains go once they can be deleted" [ -z "$(find "$BASE/releases" -maxdepth 1 -name 'tmp-pruned-*')" ]
+
+# --- REQUIRE_SECRETS=1, as shipped ---
+sed -i 's/^REQUIRE_SECRETS=0$/REQUIRE_SECRETS=1/' "$CLONE/deploy.sh"
+echo "google_client_secret = x" > "$(readlink -f "$BASE/live")/secrets.ini"
+make_release ppp6666
+deploy
+check "secrets required: a release without the asset deploys when the live file is carried" \
+    equals "$RC|$(live_release)" "0|ppp6666"
+check "secrets required: the carried file is in the new release" [ -f "$BASE/releases/ppp6666/secrets.ini" ]
+rm -f "$BASE/releases/ppp6666/secrets.ini"
+make_release qqq7777
+deploy
+check "secrets required: refused when there is neither an asset nor a carried file" [ "$RC" -ne 0 ]
+check "secrets required: says so" contains "$WORK/out" "no secrets.ini asset and no secrets.ini is carried over"
+check "secrets required: live unchanged" equals "$(live_release)" "ppp6666"
 
 echo
 if [ "$FAILS" -gt 0 ]; then
