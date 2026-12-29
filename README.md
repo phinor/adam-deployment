@@ -63,10 +63,9 @@ rollback therefore keeps the current configuration, and a deployment never loses
 
 ADAM's release workflow attaches a build to each release: `adam-<tag>.tar.gz`, with `vendor/` already installed, and
 its checksum, `adam-<tag>.tar.gz.sha256`. A server installs the build when the release has one, and refuses it if
-the checksum differs or `vendor/autoload.php` is missing; it does not then fall back to GitHub's tarball. A release
-without a build is installed as before, from GitHub's tarball with `composer install`. Once every release has had a
-build for two weeks, `REQUIRE_BUILD=1` in `deploy.sh` refuses a release without one, and servers no longer need
-Composer or Packagist to deploy.
+the checksum differs or `vendor/autoload.php` is missing. `REQUIRE_BUILD=1` in `deploy.sh` also refuses a release that
+has no build: GitHub's tarball holds neither `vendor/` nor ADAM's browser scripts, which are built for the release and
+not kept in git. Servers no longer need Composer or Packagist to deploy.
 
 ### New GitHub Personal Access Token
 

@@ -18,7 +18,7 @@ SCRIPT_DIR="$CLONE_DIR"
 # shellcheck disable=SC2034
 REQUIRE_SECRETS=0
 # shellcheck disable=SC2034
-REQUIRE_BUILD=0
+REQUIRE_BUILD=1
 
 for lib in config.sh status.sh report.sh clone.sh configs.sh secrets.sh maintenance.sh release.sh; do
     # shellcheck source=/dev/null

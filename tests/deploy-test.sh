@@ -103,6 +103,9 @@ cp "$ROOT/tools/reset_opcache.sh" "$WORK/installed-reset_opcache.sh"
 # section turns it back on. fetch-secrets-test.sh covers the asset itself.
 check "secrets: the shipped deploy.sh requires secrets.ini" contains "$CLONE/deploy.sh" "REQUIRE_SECRETS=1"
 sed -i 's/^REQUIRE_SECRETS=1$/REQUIRE_SECRETS=0/' "$CLONE/deploy.sh"
+# Most fake releases have no build either; section 20 turns that requirement back on.
+check "build: the shipped deploy.sh requires a build" contains "$CLONE/deploy.sh" "REQUIRE_BUILD=1"
+sed -i 's/^REQUIRE_BUILD=1$/REQUIRE_BUILD=0/' "$CLONE/deploy.sh"
 BASE="$WORK/base"
 echo "secret-token" > "$WORK/token"
 
