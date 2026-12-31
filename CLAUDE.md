@@ -125,12 +125,15 @@ These scripts depend on parts of the ADAM release they install. ADAM core (`phin
 `tests/Unit/Support/Cli/DeployContractTest.php` and lists the whole contract in `docs/ai-sibling-repositories.md`.
 
 - Commands: `php adam schema:migrate --all-tenants`, `cache:clear --all-tenants` and `queue:restart --all-tenants` in
-  `deploy.sh`; `php adam schema:status --config=<host>` in `provision/new-school.sh`. The move and restore scripts
+  `deploy.sh`; `php adam schema:status --config=<host>` in `provision/new-school.sh`, which also
+  tells the operator to run `install:token --config=<host>`. The move and restore scripts
   also run `schema:refresh`, `maintenance:enable`/`maintenance:disable`, `secrets:generate`, `secrets:check`,
   `docrep:storage-status --json` and `health:check --deep`, each with `--config=<host>`; the test pins only some of
   these.
 - Files: `adam` at the release root; `includes/current.txt`, which `deploy.sh` writes and ADAM reads as its release;
-  the `.ini` files at the release root (`config.ini`, `config.<host>.ini`, `secrets.ini`).
+  the `.ini` files at the release root (`config.ini`, `config.<host>.ini`, `secrets.ini`); the install token that
+  `new-school.sh` writes to the file `install_token_file` names in the school's configuration, as `FPM_USER` (ADAM
+  reads it and deletes it once the database is installed; its web installer refuses to run without it).
 
 `deploy.sh` carries on when one of those commands fails, so a mismatch breaks the fleet without stopping a deployment.
 A push to `main` reaches every server within five minutes, and it must work with the release that is live and the one

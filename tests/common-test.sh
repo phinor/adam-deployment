@@ -37,6 +37,19 @@ check "password has 20 characters" equals "${#PW}" 20
 check "password has an upper-case letter" grep -q '[A-Z]' <<< "$PW"
 check "password has a symbol" grep -q '[!@^_-]' <<< "$PW"
 
+# --- create_install_token ---
+# sudo is faked: it records the user and runs the command as this one.
+(
+    sudo () { echo "$2" > "$WORK/sudo-user"; shift 2; "$@"; }
+    FPM_USER="web-user"
+    create_install_token "$WORK/install-token" && create_install_token "$WORK/install-token-2"
+) > "$WORK/token.out"
+check "install token is 64 hexadecimal characters" grep -qxE '[0-9a-f]{64}' "$WORK/install-token"
+check "install token is readable by its owner only" equals "$(stat -c %a "$WORK/install-token")" 600
+check "install token is written as the web server's user" equals "$(cat "$WORK/sudo-user")" "web-user"
+check "install token is not printed" [ ! -s "$WORK/token.out" ]
+fails "each install token is different" cmp -s "$WORK/install-token" "$WORK/install-token-2"
+
 # --- 2. log, warn, error_exit ---
 export APP_BASE_DIR="$WORK/app"
 unset LOG_FILE
@@ -104,7 +117,7 @@ for tpl in "$ROOT"/templates/*; do
         logrotate-deployment) want="LOG_FILE" ;;
         php-adam.ini) want="TIMEZONE" ;;
         apache-vhost.conf) want="DOMAIN LIVE_DIR SERVER_ALIAS_LINE" ;;
-        school-config.ini) want="DB_HOST DB_NAME DB_PASS DB_USER DOMAIN LIVE_DIR SCHOOL WEB_DATA_DIR" ;;
+        school-config.ini) want="DB_HOST DB_NAME DB_PASS DB_USER DOMAIN INSTALL_TOKEN_FILE LIVE_DIR SCHOOL WEB_DATA_DIR" ;;
         *) want="(unknown template: add it here and to its caller)" ;;
     esac
     have=$(grep -oE '\{\{[A-Z_][A-Z0-9_]*\}\}' "$tpl" | tr -d '{}' | sort -u | paste -sd ' ' -)

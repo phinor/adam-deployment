@@ -184,6 +184,12 @@ chown -R "$FPM_USER:$FPM_GROUP" "$BASE_WEB_DIR/adam/$school"
 chown -R "$FPM_USER:$FPM_GROUP" "$BASE_WEB_DIR/temp/$school"
 chmod -R 750 "$BASE_WEB_DIR/adam/$school" 
 
+# The site is on the web before its database is installed, so ADAM's web installer runs only for whoever has this
+# one-time token. ADAM deletes the file once the database is installed; "php adam install:token" prints it until then.
+install_token_file="$BASE_WEB_DIR/adam/$school/install-token"
+create_install_token "$install_token_file" || error_exit "Could not write the install token to $install_token_file."
+log "Install token written to $install_token_file."
+
 # --- Step 5: Application Configuration ---
 log "Generating config.ini..."
 temp_config=$(mktemp)
@@ -192,6 +198,7 @@ TEMPLATES_DIR="$(dirname "$(readlink -f "$0")")/../templates"
 render_template "$TEMPLATES_DIR/school-config.ini" \
     "DB_HOST=$db_host" "DB_NAME=$db_name" "DB_USER=$db_user" "DB_PASS=$db_pass" \
     "LIVE_DIR=$BASE_APP_DIR" "DOMAIN=$domain" "WEB_DATA_DIR=$BASE_WEB_DIR" "SCHOOL=$school" \
+    "INSTALL_TOKEN_FILE=$install_token_file" \
     > "$temp_config" || error_exit "Could not write the configuration from $TEMPLATES_DIR/school-config.ini."
 
 config_file="$CONFIGS_DIR/config.$domain.ini"
@@ -316,7 +323,13 @@ echo
 echo "================================================================="
 echo -e "${YELLOW} ACTION REQUIRED: COMPLETE THE WEB INSTALLER ${NC}"
 echo "================================================================="
-echo "Open https://$domain/ and complete the installation form."
+echo "Open https://$domain/ and complete the installation form. It asks for this install token:"
+echo
+echo "    $(sudo -u "$FPM_USER" cat "$install_token_file")"
+echo
+echo "It works once, and is deleted when the database is installed. To see it again:"
+echo "    sudo -u $FPM_USER php $BASE_APP_DIR/adam install:token --config=$domain"
+echo
 echo "Cron is installed only once the database is installed and up to date."
 echo "-----------------------------------------------------------------"
 
@@ -332,6 +345,8 @@ while true; do
     fi
 
     if schema_is_current; then
+        # ADAM has already deleted the token, unless this release is older than the token.
+        sudo -u "$FPM_USER" rm -f "$install_token_file"
         install_cron
         break
     fi
