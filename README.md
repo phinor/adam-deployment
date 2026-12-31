@@ -51,6 +51,8 @@ rollback therefore keeps the current configuration, and a deployment never loses
   ordinary file. ADAM reads that file at once, and the next deployment copies it into `configs` (keeping the
   replaced copy in `configs/replaced/`) and links it again. A rollback before that deployment would lose the edit.
 - **Add a school** with `sudo provision/new-school.sh`. It writes the file into `configs` and links it into `live`.
+  It also makes the one-time install token that ADAM's web installer asks for, and prints it. ADAM deletes the token
+  once the database is installed. The script ends only when the database is installed, and then installs cron.
 - **Remove a school** by deleting both `configs/config.<host>.ini` and the link `live/config.<host>.ini`. A link left
   behind makes ADAM run that school's `--all-tenants` commands against the default `config.ini`; the next deployment
   removes it.

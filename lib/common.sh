@@ -84,6 +84,19 @@ generate_password ()
     done
 }
 
+# create_install_token <file>: writes a new one-time token for ADAM's web installer to <file>, as FPM_USER, because
+# ADAM reads the file and deletes it once the school's database is installed. Never prints the token.
+create_install_token ()
+{
+    local token
+    token=$(openssl rand -hex 32) || return 1
+    [ "${#token}" -eq 64 ] || return 1
+
+    # Through a pipe, so the token is never in a process's arguments.
+    # shellcheck disable=SC2016 # $1 belongs to the inner shell
+    printf '%s\n' "$token" | sudo -u "$FPM_USER" sh -c 'umask 077 && cat > "$1"' sh "$1"
+}
+
 # load_deploy_conf: takes APP_BASE_DIR, FPM_USER, FPM_GROUP and WEB_DATA_DIR from deploy.conf beside
 # the scripts (DEPLOY_CONF_FILE overrides the location), each unless already set, and derives the
 # paths below APP_BASE_DIR. Values are read, never evaluated: these scripts run as root.
