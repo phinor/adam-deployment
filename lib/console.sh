@@ -10,7 +10,7 @@
 #   deploy        nothing. adam-deploy deploy: one check now.
 #   lock          reason=, user= (who asked for it on the console)
 #   unlock        nothing
-#   rollback      release= (a kept release)
+#   rollback      release= (a kept release), user=
 #   config:show   config= (config.<name>.ini): the file as JSON, without its passwords and keys
 #   config:set    config=, key=, value=: changes one of the settings tools/school-config.php allows
 
@@ -72,10 +72,11 @@ console_lock ()
 
 console_rollback ()
 {
-    console_read release
+    console_read release user
     # cmd_rollback reads a leading dash as an option.
     [[ "${CONSOLE[release]}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "not a release name."
-    console_detached "$CLONE_DIR/bin/adam-deploy" rollback "${CONSOLE[release]}" --yes
+    # rollback_to writes SUDO_USER into the lock.
+    SUDO_USER="${CONSOLE[user]} (ADAM console)" console_detached "$CLONE_DIR/bin/adam-deploy" rollback "${CONSOLE[release]}" --yes
 }
 
 # console_config_file: the path of the configuration file the request names.

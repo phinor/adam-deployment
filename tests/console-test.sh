@@ -209,12 +209,12 @@ check "no temporary file is left" equals "$(find "$CONFIGS" -name '*console*' -o
 printf '#!/bin/bash\nexit 0\n' | tee "$WORK/bin/php" > "$WORK/bin/sudo"
 chmod +x "$WORK/bin/php" "$WORK/bin/sudo"
 for release in --help -x ../live 26.11.1 26.12.3; do
-    ask rollback "release=$release"
+    ask rollback "release=$release" "user=A Person"
     check "rollback: refuses $release" test "$RC" -ne 0
 done
-ask rollback "release=26.12.2"
+ask rollback "release=26.12.2" "user=A Person"
 check "rollback: the release is live" equals "$RC:$(basename "$(readlink "$BASE/live")")" 0:26.12.2
-check "rollback: deployments are locked" test -f "$BASE/deploy.lock"
+check "rollback: deployments are locked, by whoever asked" grep -qxF "user=A Person (ADAM console)" "$BASE/deploy.lock"
 
 echo
 if [ "$FAILS" -gt 0 ]; then
