@@ -31,6 +31,7 @@ die () { echo "adam-deploy: $1" >&2; exit 1; }
 COMMANDS=(
     "status;;Show the live release, the latest on GitHub, the last run and anything that needs attention"
     "inventory;;Print what this server hosts as JSON, for the ADAM console (no passwords)"
+    "console;<request>;Carry out a request of the ADAM console, its details on standard input (lib/console.sh)"
     "lock;<reason>;Pause deployments on this server, recording why and who"
     "unlock;;Resume deployments, saying whose lock it was"
     "deploy;;Check for a release and deploy it now, in the foreground, even during a back-off"
@@ -137,6 +138,27 @@ cmd_inventory ()
     # shellcheck source=lib/inventory.sh
     source "$CLONE_DIR/lib/inventory.sh"
     inventory
+}
+
+cmd_console ()
+{
+    local request="${1:-}"
+    case "$request" in
+        deploy | lock | unlock | rollback | config:show | config:set) ;;
+        *) die "not a request of the console." ;;
+    esac
+    [ $# -eq 1 ] || die "a request takes no arguments: its details come on standard input."
+    as_deploy_user
+    load
+    # common.sh has its own error_exit, which the other commands do not use.
+    # shellcheck source=lib/common.sh
+    source "$CLONE_DIR/lib/common.sh"
+    # shellcheck source=lib/console.sh
+    source "$CLONE_DIR/lib/console.sh"
+    case "$request" in
+        unlock) cmd_unlock ;;
+        *) "console_${request//:/_}" ;;
+    esac
 }
 
 cmd_lock ()

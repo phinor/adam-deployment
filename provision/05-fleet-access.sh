@@ -129,7 +129,7 @@ write_sudoers ()
     visudo -cf "$tmp" > /dev/null || { rm -f "$tmp"; die "The sudoers rule did not pass visudo -c."; }
     install -m 0440 -o root -g root "$tmp" "$SUDOERS_FILE"
     rm -f "$tmp"
-    success "Sudoers rule: $FLEET_USER may run adam-deploy inventory as $DEPLOY_USER."
+    success "Sudoers rule: $FLEET_USER may run the console's requests as $DEPLOY_USER (listed in $SUDOERS_FILE)."
 }
 
 # check_sshd: warns about settings that would refuse the account. It changes none of them.

@@ -1,3 +1,11 @@
 # Written by provision/05-fleet-access.sh: what the console's account may run here, as the deploy user
-# and never as root. Re-run that script to change it.
-adam-fleet ALL=({{DEPLOY_USER}}) NOPASSWD: /usr/local/bin/adam-deploy inventory
+# and never as root. Re-run that script to change it. The words are those of tools/fleet-gate.sh, and
+# none takes another argument: sudo refuses anything that is not exactly one of these lines.
+Cmnd_Alias ADAM_FLEET = /usr/local/bin/adam-deploy inventory, \
+    /usr/local/bin/adam-deploy console deploy, \
+    /usr/local/bin/adam-deploy console lock, \
+    /usr/local/bin/adam-deploy console unlock, \
+    /usr/local/bin/adam-deploy console rollback, \
+    /usr/local/bin/adam-deploy console config\:show, \
+    /usr/local/bin/adam-deploy console config\:set
+adam-fleet ALL=({{DEPLOY_USER}}) NOPASSWD: ADAM_FLEET

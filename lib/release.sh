@@ -568,22 +568,27 @@ validate_live_link ()
     fi
 }
 
-# previous_release: prints the name of the newest kept release other than the live one, or
-# nothing. Temporary build folders are not releases, nor is a folder without ADAM's code (what
-# pruning left of a release it could not delete, before it renamed them first).
-previous_release ()
+# kept_releases: prints the names of the kept releases other than the live one, newest first.
+# Temporary build folders are not releases, nor is a folder without ADAM's code (what pruning left of a
+# release it could not delete, before it renamed them first).
+kept_releases ()
 {
     local live dir
     live=$(basename "$(readlink -f "$LIVE_LINK" 2> /dev/null)" 2> /dev/null || true)
     # Release folders are named by release tag, so ls is safe here.
     # shellcheck disable=SC2012
-    ls -1t "$RELEASES_DIR" 2> /dev/null | while IFS= read -r dir; do
+    { ls -1t "$RELEASES_DIR" 2> /dev/null || true; } | while IFS= read -r dir; do
         case "$dir" in tmp-*) continue ;; esac
         [ "$dir" != "$live" ] || continue
         [ -f "$RELEASES_DIR/$dir/adam" ] || continue
         echo "$dir"
-        break
     done
+}
+
+# previous_release: prints the newest of them, or nothing.
+previous_release ()
+{
+    kept_releases | sed -n 1p
 }
 
 # rollback_to <release>: activates a kept release, as a deployment would, then locks deployments
