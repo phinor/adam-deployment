@@ -93,6 +93,15 @@ check "config.ini has no name" equals "$(school config.ini .name)" ""
 check "no db_host: not called local" equals "$(school config.ini .db_local)" false
 check "no password, user or key anywhere" equals "$(grep -ciE 's3cret|db_pass|db_user' "$WORK/out")" 0
 
+check "no gate installed: only the inventory is offered" equals "$(json '.requests | tojson')" '["inventory"]'
+mkdir "$WORK/base/releases/26.12.1" "$WORK/base/releases/26.12.2" "$WORK/base/releases/tmp-x" "$WORK/base/releases/26.11.9"
+touch "$WORK/base/releases/26.12."{1,2,3}/adam "$WORK/base/releases/tmp-x/adam"
+touch -d '2 days ago' "$WORK/base/releases/26.12.1"
+GATE="$ROOT/tools/fleet-gate.sh" run inventory
+check "kept releases, newest first, without the live one or leftovers" equals "$(json '.releases | tojson')" '["26.12.2","26.12.1"]'
+check "the installed gate's requests" equals "$(json '.requests | join(" ")')" \
+    "inventory deploy lock unlock rollback config:show config:set"
+
 # --- 3. Locked, failed and drifted ---
 printf 'reason=testing a "fix"\nuser=x\n' > "$WORK/base/deploy.lock"
 printf 'last_run=1700000000\nresult=failed\nstep=run migrations\n' > "$WORK/base/deploy-status"
@@ -111,7 +120,16 @@ gate () { SSH_ORIGINAL_COMMAND="$1" "$WORK/gate-dir/gate" > "$WORK/out" 2> "$WOR
 gate inventory
 check "gate: inventory runs as the deploy user" equals "$(cat "$WORK/out")" \
     "sudo [-n] [-u] [adamadmin] [/usr/local/bin/adam-deploy] [inventory]"
-for request in "" "deploy" "inventory; id" "inventory id" " inventory" "inventory
+for request in deploy lock unlock rollback config:show config:set; do
+    gate "$request"
+    check "gate: $request goes to adam-deploy console, as the deploy user" equals "$(cat "$WORK/out")" \
+        "sudo [-n] [-u] [adamadmin] [/usr/local/bin/adam-deploy] [console] [$request]"
+done
+# sudo must allow exactly the gate's words: one missing fails at the moment it is used.
+RULES=$(grep -oE 'adam-deploy (console )?[a-z]+(\\:[a-z]+)?' "$ROOT/templates/sudoers-fleet" | sed 's/.* //; s/\\//' | sort)
+WORDS=$(sed -n 's/^REQUESTS="\(.*\)"$/\1/p' "$ROOT/tools/fleet-gate.sh" | tr ' ' '\n' | sort)
+check "the sudoers rule lists the gate's requests" equals "$RULES" "$WORDS"
+for request in "" "console deploy" "deploy lock" "deploy inventory" "config:set config.ini" "rollback --yes" "inventory; id" "inventory id" " inventory" "inventory
 id" '$(id)' "*" "bash" "scp -t /tmp"; do
     gate "$request"
     check "gate: refuses '${request//$'\n'/\\n}'" equals "$RC:$(cat "$WORK/out")" "2:"

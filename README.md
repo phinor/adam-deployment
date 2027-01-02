@@ -108,6 +108,7 @@ except where noted:
 | --- | --- |
 | `adam-deploy status` | the live release, the latest on GitHub, the last run (and the step a failure stopped in), whether deployments are locked and why, the releases kept, and any stale-clone or drift warning |
 | `adam-deploy inventory` | prints what the server hosts as JSON, for the ADAM console: release, deployment state, free space and schools. No passwords |
+| `adam-deploy console <request>` | carries out a request of the ADAM console (below). Not for people: its details come on standard input |
 | `adam-deploy lock <reason>` | pauses deployments, recording the reason, who and when in `deploy.lock` |
 | `adam-deploy unlock` | resumes them, saying whose lock it was |
 | `adam-deploy deploy` | runs `deploy.sh` now, in the foreground |
@@ -121,15 +122,26 @@ except where noted:
 
 ### Access for the ADAM console
 
-The console (adam-ping) shows which school is on which server. It asks each server over SSH:
+The console (adam-ping) shows which school is on which server, controls deployments and edits a few configuration
+settings. It reaches each server over SSH:
 
 ```bash
 sudo provision/05-fleet-access.sh --key "ssh-ed25519 AAAA..." --from <address of the console's server>
 ```
 
 The script makes the account `adam-fleet`, without a password or a shell. Its key works only from that address and can
-only run `/usr/local/lib/adam-fleet/gate`, which accepts one request, `inventory`. Run the script again without options to
-repair it, or when `adam-deploy status` says that the gate differs. `--remove` takes the access away. The console's side is
+only run `/usr/local/lib/adam-fleet/gate`, which accepts these requests and nothing else. All run as the deploy user, never
+as root:
+
+| Request | Does |
+| --- | --- |
+| `inventory` | `adam-deploy inventory` |
+| `deploy`, `lock`, `unlock`, `rollback` | the `adam-deploy` command of that name. A deployment or rollback finishes even if the connection is lost |
+| `config:show` | a school's configuration file, with every password and key reported only as set or empty |
+| `config:set` | changes one setting from the list in `tools/school-config.php`, which holds no database setting, path or password. The new file is checked with PHP before it is used, and the old one is kept in `configs/replaced/` |
+
+Run the script again without options to repair it, or when `adam-deploy status` says that the gate differs: a server keeps
+its old gate, and accepts only what that gate allowed, until you do. `--remove` takes the access away. The console's side is
 in `docs/fleet-hosts.md` of adam-ping.
 
 ### Locking a release

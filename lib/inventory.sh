@@ -45,6 +45,22 @@ inventory_school ()
           db_local: $db_local, closed: $closed, readable: $readable}'
 }
 
+# inventory_requests: what the installed gate lets the console ask for, as a JSON list. The gate belongs
+# to root and is updated by hand, so it can be older than these scripts; one from before it had a list
+# accepts only the inventory.
+inventory_requests ()
+{
+    local gate="${FLEET_GATE_INSTALLED:-/usr/local/lib/adam-fleet/gate}" requests=""
+    requests=$(sed -n 's/^REQUESTS="\([a-z: ]*\)"$/\1/p' "$gate" 2> /dev/null | head -n 1 || true)
+    jq -cn --arg requests "${requests:-inventory}" '$requests | split(" ")'
+}
+
+# inventory_releases: the kept releases a rollback can go to, newest first, as a JSON list.
+inventory_releases ()
+{
+    kept_releases | jq -cR . | jq -cs .
+}
+
 # inventory: prints the JSON object. Needs load_config and set_release_paths to have run.
 inventory ()
 {
@@ -75,10 +91,11 @@ inventory ()
         --arg release "$(cat "$CURRENT_VERSION_FILE" 2> /dev/null || true)" \
         --argjson locked "$locked" --arg lock_reason "$lock_reason" \
         --arg result "$(status_get result)" --arg step "$(status_get step)" --arg last_run "$last_run" \
+        --argjson releases "$(inventory_releases)" --argjson requests "$(inventory_requests)" \
         --arg free "$free" --argjson schools "$schools" --argjson warnings "$warnings" \
         '{protocol: $protocol, hostname: $hostname,
           addresses: ($addresses | split(" ") | map(select(. != ""))),
-          release: $release,
+          release: $release, releases: $releases, requests: $requests,
           deployments: {locked: $locked, lock_reason: $lock_reason, last_result: $result, failed_step: $step,
                         last_run: ($last_run | tonumber? // null)},
           disk_free_kb: ($free | tonumber? // null),
