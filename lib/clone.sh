@@ -77,8 +77,8 @@ follow_deploy_branch ()
     fi
 }
 
-# check_drift: warns when root-owned files installed by provision/04-deploy-agent.sh differ from this clone. The
-# deploy user cannot repair them; re-running the installer as root does.
+# check_drift: warns when root-owned files installed by provision/04-deploy-agent.sh or 05-fleet-access.sh differ from
+# this clone. The deploy user cannot repair them; re-running the installer as root does.
 check_drift ()
 {
     local installed="${OPCACHE_SCRIPT_INSTALLED:-/usr/local/bin/reset_opcache.sh}" source="$SCRIPT_DIR/tools/reset_opcache.sh"
@@ -86,6 +86,11 @@ check_drift ()
 
     if [ -f "$source" ] && ! cmp -s "$installed" "$source"; then
         echo "Warning: $installed differs from $source. $fix"
+    fi
+    # Only a server the console may reach has the gate.
+    local gate="${FLEET_GATE_INSTALLED:-/usr/local/lib/adam-fleet/gate}"
+    if [ -f "$gate" ] && ! cmp -s "$gate" "$SCRIPT_DIR/tools/fleet-gate.sh"; then
+        echo "Warning: $gate differs from $SCRIPT_DIR/tools/fleet-gate.sh. Fix: sudo $SCRIPT_DIR/provision/05-fleet-access.sh"
     fi
     # sudo -n -l lists this user's rules without a password when they are NOPASSWD. If it cannot
     # list them at all, nothing is known, and nothing is said.

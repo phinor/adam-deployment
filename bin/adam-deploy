@@ -30,6 +30,7 @@ die () { echo "adam-deploy: $1" >&2; exit 1; }
 # The commands, in the order help lists them: name;arguments;summary.
 COMMANDS=(
     "status;;Show the live release, the latest on GitHub, the last run and anything that needs attention"
+    "inventory;;Print what this server hosts as JSON, for the ADAM console (no passwords)"
     "lock;<reason>;Pause deployments on this server, recording why and who"
     "unlock;;Resume deployments, saying whose lock it was"
     "deploy;;Check for a release and deploy it now, in the foreground, even during a back-off"
@@ -124,6 +125,18 @@ cmd_status ()
         [ -z "$problem" ] || echo "Warning: these scripts are stale: $problem."
     fi
     check_drift
+}
+
+cmd_inventory ()
+{
+    command -v jq > /dev/null || die "jq is not installed. Run sudo $CLONE_DIR/provision/04-deploy-agent.sh."
+    load
+    # Only here: common.sh has its own log and error_exit, which the other commands do not use.
+    # shellcheck source=lib/common.sh
+    source "$CLONE_DIR/lib/common.sh"
+    # shellcheck source=lib/inventory.sh
+    source "$CLONE_DIR/lib/inventory.sh"
+    inventory
 }
 
 cmd_lock ()
