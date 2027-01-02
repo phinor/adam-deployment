@@ -114,6 +114,7 @@ fails "render_template refuses a missing value" render_template "$WORK/t.tpl" "A
 for tpl in "$ROOT"/templates/*; do
     case "$(basename "$tpl")" in
         sudoers-opcache) want="DEPLOY_USER FPM_USER" ;;
+        sudoers-fleet) want="DEPLOY_USER" ;;
         logrotate-deployment) want="LOG_FILE" ;;
         php-adam.ini) want="TIMEZONE" ;;
         apache-vhost.conf) want="DOMAIN LIVE_DIR SERVER_ALIAS_LINE" ;;

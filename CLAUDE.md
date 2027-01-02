@@ -10,7 +10,8 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 
 - **`deploy.sh`** — Main deployment orchestrator (cron-driven). Loads `lib/`, then `main "$@"` as its last line (git pull may replace the file under a running process). The steps are in `lib/release.sh`: fetch latest GitHub release, download the release's build (`adam-<tag>.tar.gz`, checked against its `.sha256`, `vendor/` and the browser scripts included; `REQUIRE_BUILD=1` in `deploy.sh` refuses a release without a build, and 0 would install GitHub's tarball with `composer install`, which has no browser scripts), atomic symlink swap, OPcache reset, prune. Before the lock check it warns about (and reports) a stale clone and follows `DEPLOY_BRANCH`. Each run checks GitHub up to five times, a minute apart (`run_checks`), holding `deploy.mutex` only during a check, and stops once it has deployed or failed. The check sends the cached ETag (`$APP_BASE_DIR/release-cache/`); a 304 reuses the cached answer and still goes through the tag check, which is what retries a failed release. A check with nothing to do writes nothing to the log, only `last_check` in `$APP_BASE_DIR/deploy-status`. A failed release is retried after 5, 10, 20, then every 60 minutes (`DEPLOY_NOW=1`, set by `adam-deploy deploy`, skips that). GitHub not answering the check (000, 429, 5xx) is a failure only after `GITHUB_GRACE_SECONDS` (30 minutes, counted from `github_down_since` in `deploy-status`) or under `DEPLOY_NOW=1`; until then it is one log line. A failure is reported to BugSnag once a day per step and release. Exit codes: 0 deployed/current/backing off/GitHub briefly down/manually locked, 99 another run holds `deploy.mutex`, otherwise the failing step's.
 - **`provision/04-deploy-agent.sh`** (was `install.sh`) — Sets up the deployment agent: `deploy.conf`, the token (asked without echo), jq, cachetool (pinned version and SHA-256), `/usr/local/bin/reset_opcache.sh`, the sudoers rule, the log and its rotation, the cron line. Idempotent: re-running it is the repair for drift. It never chowns under `APP_BASE_DIR` (configs/ has the web server's group).
-- **`bin/adam-deploy`** — The operator's command: `status`, `lock`, `unlock`, `deploy`, `rollback`, `sync-configs`, `branch`, `tune`, `school:restore`. Commands are `noun:verb` when they act on something; each has a line in `COMMANDS` (help) and a `cmd_<name>` function (`:` and `-` become `_`). It refuses root except where the command needs it (`school:restore`, `tune apply`). Tested in `tests/deploy-test.sh`.
+- **`bin/adam-deploy`** — The operator's command: `status`, `inventory`, `lock`, `unlock`, `deploy`, `rollback`, `sync-configs`, `branch`, `tune`, `school:restore`. Commands are `noun:verb` when they act on something; each has a line in `COMMANDS` (help) and a `cmd_<name>` function (`:` and `-` become `_`). It refuses root except where the command needs it (`school:restore`, `tune apply`). Tested in `tests/deploy-test.sh`.
+- **`lib/inventory.sh`**, **`tools/fleet-gate.sh`**, **`provision/05-fleet-access.sh`** — The ADAM console's read-only access. `adam-deploy inventory` prints JSON without secrets; adam-ping reads it (`app/Hosts/Inventory.php`), so only add keys, and raise `protocol` for anything else, after adam-ping accepts it. The gate is the forced command of the account `adam-fleet`: it compares the request with a fixed list and never evaluates it. Root owns the gate, the key file and the sudoers rule, so a change to the gate needs `05-fleet-access.sh` run again on each server (`check_drift` says so).
 - **`deploy.conf`** / **`deploy.dist.conf`** — Runtime config (gitignored) and its template. Key vars: `GITHUB_REPO`, `TOKEN_PATH`, `APP_BASE_DIR`, `KEEP_RELEASES`, `FPM_USER`. Optional, each defaulting to the value the scripts used before it existed: `WEB_DATA_DIR`, `FPM_GROUP`, `DEPLOY_LOG_FILE`, `DEPLOY_BRANCH`, `BUGSNAG_API_KEY` (see `lib/config.sh`). A script reads a path or user name from here, never writes it in again.
 - **`sync-configs.sh`** — Keeps school configuration files (`config.ini`, `config.<host>.ini`) in `$APP_BASE_DIR/configs` and links them into a release. Collects ordinary files from the live release first (they are newer than the shared copy), and removes links whose file has gone. Safe to re-run; also the repair command for `live`.
 - **`fetch-secrets.sh`** — Called by `deploy.sh` with the release JSON on stdin: downloads the release's `secrets.ini` asset (Google, Entra and Slack secrets shared by every school) into the new release, validates it, and replaces the copy carried from the live release. A failed download or a bad file aborts the deploy. A release with no asset keeps the carried file; with `REQUIRE_SECRETS=1` (set in `deploy.sh`) and nothing carried, the deploy aborts. Never prints a value. Plan: `docs/superpowers/plans/2026-11-07-shared-secrets-rotation.md` in phinor/adam.
@@ -28,7 +29,7 @@ ADAM Deployment System — a set of Bash scripts that automate deployment of the
 - **`provision/`** — Run once, as root, in order on a new server:
   - `01-base.sh` — OS hardening (users, SSH, UFW firewall, fail2ban)
   - `02-web.sh` — LAMP stack (Apache, PHP 8.4-FPM, MySQL, Composer)
-  - `03-wkhtmltopdf.sh`, `04-deploy-agent.sh` — see above
+  - `03-wkhtmltopdf.sh`, `04-deploy-agent.sh`, `05-fleet-access.sh` — see above
   - `new-school.sh` — Per-school ADAM instance (directories, vhost, database, SSL). Writes the configuration into `configs/` and links it into `live`, holding `deploy.mutex` while it does
 - **`templates/`** — Files the provisioning scripts write, filled by `render_template` (`lib/common.sh`): `{{NAME}}` placeholders, values taken literally, a missing value is an error. `tests/common-test.sh` pins each template's placeholders.
 - **`tools/tune.sh`** — Auto-tunes MySQL/PHP-FPM based on detected RAM/CPU. Modes: `report`, `apply`, `revert`.
@@ -69,6 +70,7 @@ deploy.lock    → touch to pause deployments
 # The operator's command (linked as /usr/local/bin/adam-deploy by provision/04-deploy-agent.sh)
 adam-deploy help
 adam-deploy status
+adam-deploy inventory               # JSON for the console
 adam-deploy lock <reason> / adam-deploy unlock
 adam-deploy deploy                  # deploy.sh now, in the foreground
 adam-deploy rollback [<release>]    # then locks deployments
@@ -81,6 +83,7 @@ sudo provision/01-base.sh
 sudo provision/02-web.sh
 sudo provision/03-wkhtmltopdf.sh
 sudo provision/04-deploy-agent.sh    # also the repair for drift
+sudo provision/05-fleet-access.sh --key "<public key>" --from <console's address>
 
 # Add a new school instance
 sudo provision/new-school.sh

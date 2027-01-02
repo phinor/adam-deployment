@@ -32,7 +32,7 @@ generate an SSH key with `ssh-keygen`. Rerun the `cat ~/.ssh/id*.pub` command on
 | --- | --- | --- |
 | root | `deploy.sh` (cron), `sync-configs.sh`, the school move and restore scripts | every deployment, or by hand |
 | `lib/` | shared Bash functions, sourced, never run | |
-| `provision/` | `01-base.sh`, `02-web.sh`, `03-wkhtmltopdf.sh`, `04-deploy-agent.sh` (in that order, as root, on a new server), `new-school.sh` | once per server or school |
+| `provision/` | `01-base.sh`, `02-web.sh`, `03-wkhtmltopdf.sh`, `04-deploy-agent.sh`, `05-fleet-access.sh` (in that order, as root, on a new server), `new-school.sh` | once per server or school |
 | `templates/` | the files the provisioning scripts write (Apache site, school configuration, PHP settings, sudoers rule, log rotation) | |
 | `tools/` | `tune.sh`, and `reset_opcache.sh` (installed as `/usr/local/bin/reset_opcache.sh`) | by hand |
 
@@ -107,6 +107,7 @@ except where noted:
 | Command | Does |
 | --- | --- |
 | `adam-deploy status` | the live release, the latest on GitHub, the last run (and the step a failure stopped in), whether deployments are locked and why, the releases kept, and any stale-clone or drift warning |
+| `adam-deploy inventory` | prints what the server hosts as JSON, for the ADAM console: release, deployment state, free space and schools. No passwords |
 | `adam-deploy lock <reason>` | pauses deployments, recording the reason, who and when in `deploy.lock` |
 | `adam-deploy unlock` | resumes them, saying whose lock it was |
 | `adam-deploy deploy` | runs `deploy.sh` now, in the foreground |
@@ -117,6 +118,19 @@ except where noted:
 | `sudo adam-deploy school:restore <domain> <dump> [--yes]` | restores a backup into one school, with only that school closed (below) |
 
 `adam-deploy <command> --help` shows a command's arguments.
+
+### Access for the ADAM console
+
+The console (adam-ping) shows which school is on which server. It asks each server over SSH:
+
+```bash
+sudo provision/05-fleet-access.sh --key "ssh-ed25519 AAAA..." --from <address of the console's server>
+```
+
+The script makes the account `adam-fleet`, without a password or a shell. Its key works only from that address and can
+only run `/usr/local/lib/adam-fleet/gate`, which accepts one request, `inventory`. Run the script again without options to
+repair it, or when `adam-deploy status` says that the gate differs. `--remove` takes the access away. The console's side is
+in `docs/fleet-hosts.md` of adam-ping.
 
 ### Locking a release
 
